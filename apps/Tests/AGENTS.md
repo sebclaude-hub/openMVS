@@ -32,6 +32,7 @@ Located in `data/` (path compiled as `_DATA_PATH`):
 | `TestLeastAbsoluteDeviationSolver()` | Robust L1 solver |
 | `TestConfidenceInterval()` | Statistical confidence interval |
 | `MVS::MeshVertexColorsPLYTest()` | Vertex-colored PLY round-trip, ASCII and binary |
+| `MVS::OpenCLBackendTest()` | OpenCL PatchMatch backend (`_USE_OPENCL` builds): finds the requested GPU and builds its kernels; skipped without a device (Mesa rusticl: `RUSTICL_ENABLE=radeonsi`) |
 
 Tests needing scratch files use `ScopedTempDir` (`Tests.h`), which creates a uniquely
 named temporary directory, reports the failure itself, and removes the tree on scope exit:
