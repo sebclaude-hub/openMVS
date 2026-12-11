@@ -76,6 +76,12 @@ public:
 	void Init(bool bGeomConsistency);
 	void Release();
 
+	// estimates the depth-map of the reference (the first view) as the CUDA backend does (pyramid of
+	// nSubResolutionLevels, InitializeScore, nEstimationIters red-black iterations, FilterPlanes);
+	// returns false, before touching depthData, if this backend cannot estimate it (a spherical view,
+	// images beyond the device limits), so the caller estimates it on the CPU
+	bool EstimateDepthMap(const PlatformArr&, DepthData&);
+
 	Params params;
 
 private:

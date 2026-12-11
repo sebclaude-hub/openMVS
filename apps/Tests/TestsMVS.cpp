@@ -2979,7 +2979,7 @@ static bool MeshVertexColorsArchiveRoundTripTest(const Scene& scene)
 bool PipelineTest(bool forceCPU, bool verbose)
 {
 	TD_TIMER_START();
-	#if defined(_USE_CUDA) || defined(_USE_METAL)
+	#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
 	// force CPU for testing even if a GPU backend is available
 	if (forceCPU)
 		SEACAVE::CUDA::desiredDeviceIDs.clear();

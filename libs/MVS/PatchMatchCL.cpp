@@ -41,6 +41,9 @@
 
 #include "PatchMatchCL_cl.h" // kPatchMatchCL: the embedded PatchMatchCL.cl
 
+#include <deque>
+#include <map>
+
 using namespace MVS;
 
 
@@ -49,10 +52,62 @@ using namespace MVS;
 // options every program of PatchMatchCL.cl is built with
 #define PATCHMATCHCL_BUILD_OPTIONS "-cl-std=CL1.2"
 
+// the work-group of every kernel: 64 work-items along a row (one wavefront on AMD GCN)
+#define PATCHMATCHCL_GROUP_SIZE 64
+
+// the row bands of a pass (entwurf 9.5): each band is its own submission, so that no submission
+// comes near the GPU watchdog (2 s on amdgpu); the band height follows the measured time of the
+// ProcessPixel bands towards the target, per program (the cost grows with the views) and reference
+// width (the cost per pixel grows with the image size: caches), shrinking at
+// once and growing by at most a quarter per band (the cost varies with the image content); the
+// first band of a program covers PATCHMATCHCL_BAND_FIRST_PIXELS*5/NUM_VIEWS pixels of the reference
+// (~200 ms for 5 views with geometric consistency at a width of 2560 on a Radeon 550X at 25 W)
+#define PATCHMATCHCL_BAND_TARGET_MS 200.0
+#define PATCHMATCHCL_BAND_FIRST_PIXELS (128*2560)
+#define PATCHMATCHCL_BAND_GROWTH 1.25
+#define PATCHMATCHCL_BAND_MIN_ROWS 16
+
+// an OpenCL call that fails leaves the device state unknown: report it and stop, as the CUDA backend does
+#define CL_CHECK(call) CheckCL((call), #call, __FILE__, __LINE__)
+
+#pragma push_macro("VERBOSE")
+#undef VERBOSE
+#define VERBOSE(...) LOG(lt, __VA_ARGS__)
+DEFINE_LOG_NAME(lt, _T("PtchMtch"));
+
 
 // S T R U C T S ///////////////////////////////////////////////////
 
 namespace {
+
+void CheckCL(cl_int err, const char* call, const char* file, int line)
+{
+	if (err == CL_SUCCESS)
+		return;
+	VERBOSE("OpenCL error at %s:%d: %s (code %d)", file, line, call, err);
+	ASSERT("OpenCLError" == NULL);
+	exit(EXIT_FAILURE);
+}
+
+// the kernels' View (PatchMatchCL.cl): a view relative to the reference
+struct ClView {
+	float fx, fy, cx, cy;
+	float R[9];
+	float t[3];
+	float C[3];
+	int32_t width, height;
+	uint32_t imageLayer, depthLayer;
+};
+static_assert(sizeof(ClView) == 92, "layout of the View of PatchMatchCL.cl");
+#define NO_LAYER 0xffffffffu
+
+// the kernels' Params (PatchMatchCL.cl)
+struct ClParams {
+	float fDepthMin, fDepthMax;
+	int32_t nInitTopK, bLowResProcessed;
+	float fThresholdKeepCost;
+};
+static_assert(sizeof(ClParams) == 20, "layout of the Params of PatchMatchCL.cl");
 
 String DeviceInfoString(cl_device_id device, cl_device_info param)
 {
@@ -144,11 +199,45 @@ void LogNoDevice()
 } // namespace
 
 struct CL::PatchMatch::Impl {
+	// the kernels of one program, built for a number of neighbor views and the geometric consistency
+	struct Program {
+		cl_program program = NULL;
+		cl_kernel initializeScore = NULL, processPixel = NULL, filterPlanes = NULL;
+		bool firstLaunch[3] = {true, true, true}; // the first launch of each kernel is timed (lazy compilation)
+		std::map<int, double> bandPixels; // by reference width: pixels of the reference per band
+		int numViews = 0;
+		// the band state of a reference width
+		double& BandPixels(int width) {
+			const auto it = bandPixels.find(width);
+			if (it != bandPixels.end())
+				return it->second;
+			return bandPixels.emplace(width, (double)PATCHMATCHCL_BAND_FIRST_PIXELS * 5 / numViews).first->second;
+		}
+	};
+
 	cl_device_id device = NULL;
 	cl_context context = NULL;
 	cl_command_queue queue = NULL;
-	cl_program program = NULL;
+	cl_program program = NULL; // without NUM_VIEWS: only ScoreSamples, the check that the kernels build
+	std::map<std::pair<int,int>, Program> programs; // by (NUM_VIEWS, GEOM)
 	bool valid = false;
+	// device limits
+	cl_ulong maxAlloc = 0;
+	size_t maxImageWidth = 0, maxImageHeight = 0, maxImageLayers = 0;
+
+	// the device buffers, grown as needed and reused by every level and depth-map
+	cl_mem images = NULL, depths = NULL; // image2d_array_t: one layer per view, per neighbor depth-map
+	int imagesW = 0, imagesH = 0, imagesLayers = 0;
+	int depthsW = 0, depthsH = 0, depthsLayers = 0;
+	cl_mem views = NULL, kernelParams = NULL;
+	cl_mem planes = NULL, costs = NULL, randStates = NULL, selectedViews = NULL, lowDepths = NULL;
+	size_t area = 0; // the pixels the per-pixel buffers hold
+	std::vector<cl_float4> hostPlanes;
+
+	// the row bands
+	double longestBandMs = 0; // since the last Release()
+	double longestBandMsDepthMap = 0;
+	unsigned numDepthMaps = 0;
 
 	Impl() {
 		device = SelectDevice();
@@ -162,16 +251,33 @@ struct CL::PatchMatch::Impl {
 			VERBOSE("error: OpenCL context not created (%d)", err);
 			return;
 		}
-		queue = clCreateCommandQueue(context, device, 0, &err);
+		// profiling: the band heights follow the measured kernel time
+		queue = clCreateCommandQueue(context, device, CL_QUEUE_PROFILING_ENABLE, &err);
 		if (err != CL_SUCCESS) {
 			VERBOSE("error: OpenCL command queue not created (%d)", err);
 			return;
 		}
-		if (!BuildProgram())
+		maxAlloc = DeviceInfo<cl_ulong>(device, CL_DEVICE_MAX_MEM_ALLOC_SIZE);
+		maxImageWidth = DeviceInfo<size_t>(device, CL_DEVICE_IMAGE2D_MAX_WIDTH);
+		maxImageHeight = DeviceInfo<size_t>(device, CL_DEVICE_IMAGE2D_MAX_HEIGHT);
+		maxImageLayers = DeviceInfo<size_t>(device, CL_DEVICE_IMAGE_MAX_ARRAY_SIZE);
+		if (!DeviceInfo<cl_bool>(device, CL_DEVICE_IMAGE_SUPPORT)) {
+			VERBOSE("error: the OpenCL device has no image support");
+			return;
+		}
+		program = BuildProgram(PATCHMATCHCL_BUILD_OPTIONS);
+		if (program == NULL)
 			return;
 		valid = true;
 	}
 	~Impl() {
+		ReleaseBuffers();
+		for (auto& p: programs) {
+			for (cl_kernel k: {p.second.initializeScore, p.second.processPixel, p.second.filterPlanes})
+				if (k)
+					clReleaseKernel(k);
+			clReleaseProgram(p.second.program);
+		}
 		if (program)
 			clReleaseProgram(program);
 		if (queue)
@@ -180,32 +286,220 @@ struct CL::PatchMatch::Impl {
 			clReleaseContext(context);
 	}
 
-	// build the embedded kernels for the device; the build log is reported on failure
-	bool BuildProgram() {
+	// build the embedded kernels with the given options; the build log is reported on failure
+	cl_program BuildProgram(const std::string& options) {
 		TIMER_START();
 		const char* src = kPatchMatchCL;
 		cl_int err;
-		program = clCreateProgramWithSource(context, 1, &src, NULL, &err);
+		cl_program prog = clCreateProgramWithSource(context, 1, &src, NULL, &err);
 		if (err != CL_SUCCESS) {
 			VERBOSE("error: OpenCL program not created (%d)", err);
-			return false;
+			return NULL;
 		}
-		err = clBuildProgram(program, 1, &device, PATCHMATCHCL_BUILD_OPTIONS, NULL, NULL);
+		err = clBuildProgram(prog, 1, &device, options.c_str(), NULL, NULL);
 		if (err != CL_SUCCESS) {
 			size_t len = 0;
-			clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_LOG, 0, NULL, &len);
+			clGetProgramBuildInfo(prog, device, CL_PROGRAM_BUILD_LOG, 0, NULL, &len);
 			std::string log(len, '\0');
 			if (len)
-				clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_LOG, len, &log[0], NULL);
-			VERBOSE("error: the OpenCL PatchMatch kernels do not build (%d):\n%s", err, log.c_str());
-			return false;
+				clGetProgramBuildInfo(prog, device, CL_PROGRAM_BUILD_LOG, len, &log[0], NULL);
+			VERBOSE("error: the OpenCL PatchMatch kernels do not build (%d, options '%s'):\n%s", err, options.c_str(), log.c_str());
+			clReleaseProgram(prog);
+			return NULL;
 		}
-		VERBOSE("OpenCL device: %s (%s, %u compute units, %u MiB); kernels built in %.0f ms",
-			DeviceInfoString(device, CL_DEVICE_NAME).c_str(), DeviceInfoString(device, CL_DEVICE_VERSION).c_str(),
-			DeviceInfo<cl_uint>(device, CL_DEVICE_MAX_COMPUTE_UNITS),
-			(unsigned)(DeviceInfo<cl_ulong>(device, CL_DEVICE_GLOBAL_MEM_SIZE) >> 20),
-			(double)TIMER_GET());
-		return true;
+		if (program == NULL) // the first program: report the device
+			VERBOSE("OpenCL device: %s (%s, %u compute units, %u MiB); kernels built in %.0f ms",
+				DeviceInfoString(device, CL_DEVICE_NAME).c_str(), DeviceInfoString(device, CL_DEVICE_VERSION).c_str(),
+				DeviceInfo<cl_uint>(device, CL_DEVICE_MAX_COMPUTE_UNITS),
+				(unsigned)(DeviceInfo<cl_ulong>(device, CL_DEVICE_GLOBAL_MEM_SIZE) >> 20),
+				(double)TIMER_GET());
+		return prog;
+	}
+
+	// the program of the kernels for numViews neighbor views, built at the first request
+	Program& GetProgram(int numViews, bool bGeom) {
+		const auto key = std::make_pair(numViews, bGeom ? 1 : 0);
+		auto it = programs.find(key);
+		if (it != programs.end())
+			return it->second;
+		TIMER_START();
+		const std::string options = String::FormatString("%s -DNUM_VIEWS=%d -DGEOM=%d", PATCHMATCHCL_BUILD_OPTIONS, numViews, bGeom ? 1 : 0);
+		Program p;
+		p.numViews = numViews;
+		p.program = BuildProgram(options);
+		if (p.program == NULL)
+			exit(EXIT_FAILURE); // the program without NUM_VIEWS built, so this is a defect of the kernels
+		const double buildMs = (double)TIMER_GET();
+		cl_int err;
+		p.initializeScore = clCreateKernel(p.program, "InitializeScore", &err); CL_CHECK(err);
+		p.processPixel = clCreateKernel(p.program, "ProcessPixel", &err); CL_CHECK(err);
+		p.filterPlanes = clCreateKernel(p.program, "FilterPlanes", &err); CL_CHECK(err);
+		VERBOSE("OpenCL PatchMatch program for %d views%s built in %.0f ms (kernels created after %.0f ms)",
+			numViews, bGeom ? " with geometric consistency" : "", buildMs, (double)TIMER_GET());
+		return programs.emplace(key, p).first->second;
+	}
+
+	void ReleaseBuffers() {
+		for (cl_mem* m: {&images, &depths, &views, &kernelParams, &planes, &costs, &randStates, &selectedViews, &lowDepths}) {
+			if (*m)
+				clReleaseMemObject(*m);
+			*m = NULL;
+		}
+		imagesW = imagesH = imagesLayers = 0;
+		depthsW = depthsH = depthsLayers = 0;
+		area = 0;
+		hostPlanes = std::vector<cl_float4>();
+	}
+
+	cl_mem CreateImageArray(int width, int height, int layers) {
+		const cl_image_format format = {CL_R, CL_FLOAT};
+		cl_image_desc desc;
+		memset(&desc, 0, sizeof(desc));
+		desc.image_type = CL_MEM_OBJECT_IMAGE2D_ARRAY;
+		desc.image_width = (size_t)width;
+		desc.image_height = (size_t)height;
+		desc.image_array_size = (size_t)layers;
+		cl_int err;
+		cl_mem m = clCreateImage(context, CL_MEM_READ_ONLY, &format, &desc, NULL, &err);
+		CL_CHECK(err);
+		return m;
+	}
+	cl_mem CreateBuffer(cl_mem_flags flags, size_t size) {
+		cl_int err;
+		cl_mem m = clCreateBuffer(context, flags, size, NULL, &err);
+		CL_CHECK(err);
+		return m;
+	}
+
+	// whether an image array of the given size fits the device limits (one allocation each)
+	bool FitsImageArray(int width, int height, int layers) const {
+		return (size_t)width <= maxImageWidth && (size_t)height <= maxImageHeight && (size_t)layers <= maxImageLayers &&
+			(cl_ulong)width * (cl_ulong)height * (cl_ulong)layers * sizeof(float) <= maxAlloc;
+	}
+
+	// grow the device buffers to hold the views of a level: every layer as large as the largest view,
+	// the per-pixel buffers as large as the reference
+	void Reserve(int layerW, int layerH, int numImages, bool bGeom, const cv::Size& sizeRef) {
+		if (images == NULL || layerW > imagesW || layerH > imagesH || numImages > imagesLayers) {
+			if (images)
+				clReleaseMemObject(images);
+			imagesW = MAXF(layerW, imagesW); imagesH = MAXF(layerH, imagesH); imagesLayers = MAXF(numImages, imagesLayers);
+			images = CreateImageArray(imagesW, imagesH, imagesLayers);
+		}
+		// without geometric consistency a single texel stands for the never read depth-maps
+		const int dW = bGeom ? layerW : 1, dH = bGeom ? layerH : 1, dLayers = bGeom ? MAXF(numImages - 1, 1) : 1;
+		if (depths == NULL || dW > depthsW || dH > depthsH || dLayers > depthsLayers) {
+			if (depths)
+				clReleaseMemObject(depths);
+			depthsW = MAXF(dW, depthsW); depthsH = MAXF(dH, depthsH); depthsLayers = MAXF(dLayers, depthsLayers);
+			depths = CreateImageArray(depthsW, depthsH, depthsLayers);
+		}
+		if (views == NULL) {
+			views = CreateBuffer(CL_MEM_READ_ONLY, sizeof(ClView) * (OPTDENSE::MAX_ESTIMATION_NEIGHBORS + 1));
+			kernelParams = CreateBuffer(CL_MEM_READ_ONLY, sizeof(ClParams));
+		}
+		const size_t areaRef = (size_t)sizeRef.area();
+		if (areaRef > area) {
+			for (cl_mem* m: {&planes, &costs, &randStates, &selectedViews, &lowDepths})
+				if (*m)
+					clReleaseMemObject(*m);
+			area = areaRef;
+			planes = CreateBuffer(CL_MEM_READ_WRITE, sizeof(cl_float4) * area);
+			costs = CreateBuffer(CL_MEM_READ_WRITE, sizeof(float) * area);
+			randStates = CreateBuffer(CL_MEM_READ_WRITE, sizeof(uint32_t) * area);
+			selectedViews = CreateBuffer(CL_MEM_READ_WRITE, sizeof(uint32_t) * area);
+			lowDepths = CreateBuffer(CL_MEM_READ_ONLY, sizeof(float) * area);
+			hostPlanes.resize(area);
+		}
+	}
+
+	// write a float image into a layer of an image array (blocking: the source may be a temporary)
+	void WriteLayer(cl_mem array, int layer, const cv::Mat1f& src) {
+		ASSERT(src.type() == CV_32FC1);
+		const size_t origin[3] = {0, 0, (size_t)layer};
+		const size_t region[3] = {(size_t)src.cols, (size_t)src.rows, 1};
+		CL_CHECK(clEnqueueWriteImage(queue, array, CL_TRUE, origin, region, src.step[0], 0, src.ptr<float>(), 0, NULL, NULL));
+	}
+
+	// the duration of a finished command in ms (profiling)
+	static double EventMs(cl_event ev) {
+		cl_ulong t0 = 0, t1 = 0;
+		CL_CHECK(clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, sizeof(t0), &t0, NULL));
+		CL_CHECK(clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END, sizeof(t1), &t1, NULL));
+		return (double)(t1 - t0) * 1e-6;
+	}
+
+	// run a kernel over the rows of the reference in bands (entwurf 9.5); its last argument is the first
+	// row of the band; rowItems work-items per row; bAdapt: the band time steers the band height
+	// (ProcessPixel); at most two bands are queued, the older one is awaited before the next is sent
+	void RunBands(cl_kernel kernel, cl_uint argY0, size_t rowItems, int width, int height, bool bAdapt, double& bandPixels, bool& firstLaunch, const char* name) {
+		const size_t local[2] = {PATCHMATCHCL_GROUP_SIZE, 1};
+		const size_t globalX = (rowItems + PATCHMATCHCL_GROUP_SIZE - 1) / PATCHMATCHCL_GROUP_SIZE * PATCHMATCHCL_GROUP_SIZE;
+		struct Band { cl_event ev; int rows; };
+		std::deque<Band> inFlight;
+		const auto Finish = [&]() {
+			const Band band = inFlight.front();
+			inFlight.pop_front();
+			CL_CHECK(clWaitForEvents(1, &band.ev));
+			const double ms = EventMs(band.ev);
+			CL_CHECK(clReleaseEvent(band.ev));
+			longestBandMsDepthMap = MAXF(longestBandMsDepthMap, ms);
+			if (bAdapt && ms > 0) {
+				// the pixels of a band of the target time, growing by at most PATCHMATCHCL_BAND_GROWTH beyond
+				// the measured band (a band cut short by the image end does not shrink it)
+				const double pixels = (double)band.rows * width;
+				bandPixels = MINF(pixels * PATCHMATCHCL_BAND_TARGET_MS / ms, MAXF(bandPixels, PATCHMATCHCL_BAND_GROWTH * pixels));
+			}
+		};
+		int rows = 0;
+		for (int y0 = 0; y0 < height; y0 += rows) {
+			rows = MINF(MAXF((int)(bandPixels / width) & ~1, PATCHMATCHCL_BAND_MIN_ROWS), height - y0);
+			const size_t global[2] = {globalX, (size_t)rows};
+			CL_CHECK(clSetKernelArg(kernel, argY0, sizeof(cl_int), &y0));
+			Band band;
+			band.rows = rows;
+			Timer::SysType tLaunch = 0;
+			if (firstLaunch)
+				tLaunch = Timer::GetSysTime();
+			CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 2, NULL, global, local, 0, NULL, &band.ev));
+			CL_CHECK(clFlush(queue));
+			if (firstLaunch) {
+				// the driver may compile the kernel only now: the wall time of the first band beyond its run
+				CL_CHECK(clWaitForEvents(1, &band.ev));
+				const double wallMs = Timer::SysTime2TimeMs(Timer::GetSysTime() - tLaunch);
+				VERBOSE("OpenCL kernel %s: first band %.0f ms until done, %.1f ms of it on the GPU", name, wallMs, EventMs(band.ev));
+				firstLaunch = false;
+			}
+			inFlight.push_back(band);
+			if (inFlight.size() >= 2)
+				Finish();
+		}
+		while (!inFlight.empty())
+			Finish();
+	}
+
+	// one pyramid level on the device: InitializeScore, the red-black iterations, FilterPlanes
+	void Run(Program& prog, const PatchMatch::Params& params, int width, int height) {
+		double& bandPixels = prog.BandPixels(width);
+		cl_mem buffers[] = {views, kernelParams, images, depths, planes, lowDepths, costs, randStates, selectedViews};
+		for (cl_uint a = 0; a < 9; ++a)
+			CL_CHECK(clSetKernelArg(prog.initializeScore, a, sizeof(cl_mem), &buffers[a]));
+		RunBands(prog.initializeScore, 9, (size_t)width, width, height, false, bandPixels, prog.firstLaunch[0], "InitializeScore");
+		for (cl_uint a = 0; a < 9; ++a)
+			CL_CHECK(clSetKernelArg(prog.processPixel, a, sizeof(cl_mem), &buffers[a]));
+		for (cl_int iter = 0; iter < params.nEstimationIters; ++iter) {
+			CL_CHECK(clSetKernelArg(prog.processPixel, 9, sizeof(cl_int), &iter));
+			for (cl_int parity = 0; parity < 2; ++parity) { // black, then red
+				CL_CHECK(clSetKernelArg(prog.processPixel, 10, sizeof(cl_int), &parity));
+				RunBands(prog.processPixel, 11, (size_t)(width + 1) / 2, width, height, true, bandPixels, prog.firstLaunch[1], "ProcessPixel");
+			}
+		}
+		if (params.fThresholdKeepCost > 0) {
+			cl_mem filterBuffers[] = {views, kernelParams, planes, costs, selectedViews};
+			for (cl_uint a = 0; a < 5; ++a)
+				CL_CHECK(clSetKernelArg(prog.filterPlanes, a, sizeof(cl_mem), &filterBuffers[a]));
+			RunBands(prog.filterPlanes, 5, (size_t)width, width, height, false, bandPixels, prog.firstLaunch[2], "FilterPlanes");
+		}
 	}
 };
 
@@ -245,8 +539,248 @@ void CL::PatchMatch::Init(bool bGeomConsistency)
 
 void CL::PatchMatch::Release()
 {
-	// nothing yet: the per-depth-map device buffers come with EstimateDepthMap
+	if (impl->numDepthMaps)
+		VERBOSE("OpenCL PatchMatch: %u depth-maps%s, longest band %.0f ms (target %.0f ms)", impl->numDepthMaps,
+			params.bGeomConsistency ? " with geometric consistency" : "", impl->longestBandMs, PATCHMATCHCL_BAND_TARGET_MS);
+	impl->numDepthMaps = 0;
+	impl->longestBandMs = 0;
+	impl->ReleaseBuffers();
+}
+
+// the flow of MVS::CUDA::PatchMatch::EstimateDepthMap (PatchMatchCUDA.cpp) for pinhole views
+bool CL::PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depthData)
+{
+	TD_TIMER_STARTD();
+	ASSERT(impl->valid);
+	ASSERT(depthData.images.size() > 1);
+	const IIndex numImages = depthData.images.size();
+	ASSERT(numImages - 1 <= OPTDENSE::MAX_ESTIMATION_NEIGHBORS);
+
+	// what this backend cannot estimate goes to the CPU, decided before anything is changed: spherical
+	// views, and images whose arrays exceed the device limits at full resolution (the largest level)
+	int layerW = 0, layerH = 0;
+	for (const DepthData::ViewData& view: depthData.images) {
+		if (view.IsSpherical())
+			return false;
+		layerW = MAXF(layerW, view.image.cols);
+		layerH = MAXF(layerH, view.image.rows);
+	}
+	if (!impl->FitsImageArray(layerW, layerH, (int)numImages) ||
+		(params.bGeomConsistency && !impl->FitsImageArray(layerW, layerH, (int)numImages - 1))) {
+		VERBOSE("OpenCL: the %u images of %dx%d exceed the device limits; depth-map %u estimated on the CPU",
+			numImages, layerW, layerH, depthData.GetView().GetID());
+		return false;
+	}
+	impl->longestBandMsDepthMap = 0;
+
+	// multi-resolution
+	DepthData& fullResDepthData(depthData);
+	const unsigned totalScaleNumber(params.bGeomConsistency ? 0u : OPTDENSE::nSubResolutionLevels);
+	DepthMap lowResDepthMap;
+	NormalMap lowResNormalMap;
+	ViewsMap lowResViewsMap;
+	params.nNumViews = (int)numImages-1;
+	params.nInitTopK = MINF(Params().nInitTopK, params.nNumViews); // from the default each time: the object is reused
+	params.fDepthMin = depthData.dMin;
+	params.fDepthMax = depthData.dMax;
+	Impl::Program& prog = impl->GetProgram(params.nNumViews, params.bGeomConsistency);
+	const int maxPixelViews(MINF(params.nNumViews, 4));
+	// the ignore mask of the reference, at the resolution of the estimate, applied at the end
+	BitMatrix mask;
+	const bool bMasked(DepthEstimator::ImportIgnoreMask(*depthData.GetView().pImageData, platforms, depthData.images.front().image.size(), OPTDENSE::nIgnoreMaskLabel, mask));
+	std::vector<ClView> clViews(numImages);
+	size_t numNonFinite = 0;
+	for (unsigned scaleNumber = totalScaleNumber+1; scaleNumber-- > 0; ) {
+		// initialize
+		const float scale = 1.f / POWI(2, scaleNumber);
+		DepthData currentDepthData(DepthMapsData::ScaleDepthData(fullResDepthData, scale));
+		DepthData& depthData(scaleNumber==0 ? fullResDepthData : currentDepthData);
+		const Image8U::Size size(depthData.images.front().image.size());
+		params.bLowResProcessed = false;
+		if (scaleNumber != totalScaleNumber) {
+			// all resolutions, but the smallest one, if multi-resolution is enabled
+			params.bLowResProcessed = true;
+			// INTER_NEAREST preserves [dMin, dMax] / normalized-normals / correct-view-IDs
+			cv::resize(lowResDepthMap, depthData.depthMap, size, 0, 0, cv::INTER_NEAREST);
+			cv::resize(lowResNormalMap, depthData.normalMap, size, 0, 0, cv::INTER_NEAREST);
+			cv::resize(lowResViewsMap, depthData.viewsMap, size, 0, 0, cv::INTER_NEAREST);
+		} else {
+			if (totalScaleNumber > 0) {
+				// smallest resolution, when multi-resolution is enabled
+				fullResDepthData.depthMap.release();
+				fullResDepthData.normalMap.release();
+				fullResDepthData.confMap.release();
+				fullResDepthData.viewsMap.release();
+			}
+			// smallest resolution if multi-resolution is enabled; highest otherwise
+			if (depthData.viewsMap.empty())
+				depthData.viewsMap.create(size);
+		}
+		if (scaleNumber == 0) {
+			// highest resolution
+			if (depthData.confMap.empty())
+				depthData.confMap.create(size);
+		}
+
+		// set keep threshold to:
+		params.fThresholdKeepCost = OPTDENSE::fNCCThresholdKeep;
+		if (totalScaleNumber) {
+			// multi-resolution enabled
+			if (scaleNumber > 0 && scaleNumber != totalScaleNumber) {
+				// all sub-resolutions, but the smallest and highest
+				params.fThresholdKeepCost = 0.f; // disable filtering
+			} else if (scaleNumber == totalScaleNumber || (!params.bGeomConsistency && OPTDENSE::nEstimationGeometricIters)) {
+				// smallest sub-resolution OR highest resolution and geometric consistency is not running but enabled
+				params.fThresholdKeepCost = OPTDENSE::fNCCThresholdKeep*1.2f;
+			}
+		} else {
+			// multi-resolution disabled
+			if (!params.bGeomConsistency && OPTDENSE::nEstimationGeometricIters) {
+				// geometric consistency is not running but enabled
+				params.fThresholdKeepCost = OPTDENSE::fNCCThresholdKeep*1.2f;
+			}
+		}
+
+		// the device buffers, then the views: cameras relative to the reference (the centers taken from
+		// the reference center in double before the conversion to float, as the CUDA backend does), the
+		// images and, with the geometric consistency, the depth-maps of the neighbors on the image grid
+		int levelW = 0, levelH = 0;
+		for (const DepthData::ViewData& view: depthData.images) {
+			levelW = MAXF(levelW, view.image.cols);
+			levelH = MAXF(levelH, view.image.rows);
+		}
+		impl->Reserve(levelW, levelH, (int)numImages, params.bGeomConsistency, size);
+		const SEACAVE::Point3& centerRef = depthData.images[0].camera.C;
+		const SEACAVE::Matrix3x3f Rref(depthData.images[0].camera.R);
+		uint32_t numDepthLayers = 0;
+		for (IIndex i = 0; i < numImages; ++i) {
+			const DepthData::ViewData& view = depthData.images[i];
+			const Image32F& image = view.image;
+			const SEACAVE::Matrix3x3f K(view.camera.K), R(view.camera.R);
+			const SEACAVE::Point3f C(view.camera.C - centerRef); // the reference center is (0,0,0)
+			ClView& v = clViews[i];
+			v.fx = K(0,0); v.fy = K(1,1); v.cx = K(0,2); v.cy = K(1,2);
+			// UploadCameras (PatchMatchCUDA.cu): R*Rref^T, t = R*(Cref - C), in float
+			for (int r = 0; r < 3; ++r) {
+				for (int k = 0; k < 3; ++k)
+					v.R[r*3+k] = R(r,0)*Rref(k,0) + R(r,1)*Rref(k,1) + R(r,2)*Rref(k,2);
+				v.t[r] = R(r,0)*(-C.x) + R(r,1)*(-C.y) + R(r,2)*(-C.z);
+			}
+			// the view center -R^T*t in double (the geometric consistency of the kernels relies on it)
+			for (int k = 0; k < 3; ++k)
+				v.C[k] = (float)-((double)v.R[0*3+k]*v.t[0] + (double)v.R[1*3+k]*v.t[1] + (double)v.R[2*3+k]*v.t[2]);
+			v.width = image.cols;
+			v.height = image.rows;
+			v.imageLayer = (uint32_t)i;
+			v.depthLayer = NO_LAYER;
+			impl->WriteLayer(impl->images, (int)i, image);
+			if (params.bGeomConsistency && i > 0 && !view.depthMap.empty()) {
+				// set previously computed depth-map
+				DepthMap depthMap(view.depthMap);
+				if (depthMap.size() != image.size()) // a neighbor image scaled onto its uniform grid
+					MVS::Image::ResizeUniform(depthMap, depthMap, image.size(), cv::INTER_LINEAR);
+				v.depthLayer = numDepthLayers;
+				impl->WriteLayer(impl->depths, (int)numDepthLayers++, depthMap);
+			}
+		}
+		CL_CHECK(clEnqueueWriteBuffer(impl->queue, impl->views, CL_TRUE, 0, sizeof(ClView) * numImages, clViews.data(), 0, NULL, NULL));
+		const ClParams clParams = {params.fDepthMin, params.fDepthMax, params.nInitTopK, params.bLowResProcessed ? 1 : 0, params.fThresholdKeepCost};
+		CL_CHECK(clEnqueueWriteBuffer(impl->queue, impl->kernelParams, CL_TRUE, 0, sizeof(ClParams), &clParams, 0, NULL, NULL));
+
+		// load depth-map and normal-map into device memory
+		ASSERT(depthData.depthMap.size() == size && depthData.normalMap.size() == size);
+		const size_t area = (size_t)size.area();
+		cl_float4* const estimates = impl->hostPlanes.data();
+		for (int r = 0; r < depthData.depthMap.rows; ++r) {
+			const int baseIndex = r * depthData.depthMap.cols;
+			for (int c = 0; c < depthData.depthMap.cols; ++c) {
+				const Normal& n = depthData.normalMap(r, c);
+				cl_float4& depthNormal = estimates[baseIndex + c];
+				depthNormal.s[0] = n.x; depthNormal.s[1] = n.y; depthNormal.s[2] = n.z;
+				depthNormal.s[3] = depthData.depthMap(r, c);
+			}
+		}
+		CL_CHECK(clEnqueueWriteBuffer(impl->queue, impl->planes, CL_TRUE, 0, sizeof(cl_float4) * area, estimates, 0, NULL, NULL));
+		// load low resolution depth-map into device memory
+		if (params.bLowResProcessed) {
+			ASSERT(depthData.depthMap.isContinuous());
+			CL_CHECK(clEnqueueWriteBuffer(impl->queue, impl->lowDepths, CL_TRUE, 0, sizeof(float) * area, depthData.depthMap.ptr<float>(), 0, NULL, NULL));
+		}
+
+		// run the kernels, then read back the planes, the costs (into the confidence-map, if any) and
+		// the selected views (bit-mask, into the views-map)
+		ASSERT(!depthData.viewsMap.empty() && depthData.viewsMap.isContinuous() && depthData.viewsMap.size() == size);
+		impl->Run(prog, params, size.width, size.height);
+		CL_CHECK(clEnqueueReadBuffer(impl->queue, impl->planes, CL_FALSE, 0, sizeof(cl_float4) * area, estimates, 0, NULL, NULL));
+		if (!depthData.confMap.empty()) {
+			ASSERT(depthData.confMap.isContinuous() && depthData.confMap.size() == size);
+			CL_CHECK(clEnqueueReadBuffer(impl->queue, impl->costs, CL_FALSE, 0, sizeof(float) * area, depthData.confMap.ptr<float>(), 0, NULL, NULL));
+		}
+		CL_CHECK(clEnqueueReadBuffer(impl->queue, impl->selectedViews, CL_TRUE, 0, sizeof(uint32_t) * area, depthData.viewsMap.getData(), 0, NULL, NULL));
+
+		// load depth-map, normal-map and confidence-map from device memory
+		for (int r = 0; r < depthData.depthMap.rows; ++r) {
+			for (int c = 0; c < depthData.depthMap.cols; ++c) {
+				const int index = r * depthData.depthMap.cols + c;
+				const cl_float4& depthNormal = estimates[index];
+				const Depth depth = depthNormal.s[3];
+				if (!ISFINITE(depth) || !ISFINITE(depthNormal.s[0]) || !ISFINITE(depthNormal.s[1]) || !ISFINITE(depthNormal.s[2]))
+					++numNonFinite;
+				ASSERT(ISFINITE(depth));
+				depthData.depthMap(r, c) = depth;
+				depthData.normalMap(r, c) = Normal(depthNormal.s[0], depthNormal.s[1], depthNormal.s[2]);
+				if (scaleNumber == 0) {
+					// converted ZNCC [0-2] score, where 0 is best, to [0-1] confidence, where 1 is best
+					ASSERT(!depthData.confMap.empty());
+					float& conf = depthData.confMap(r, c);
+					if (!ISFINITE(conf))
+						++numNonFinite;
+					conf = conf >= 1.f ? 0.f : 1.f - conf;
+					// map pixel views from bit-mask to index
+					ViewsID& views = depthData.viewsMap(r, c);
+					if (depth > 0) {
+						const uint32_t bitviews(*reinterpret_cast<const uint32_t*>(views.val));
+						int j = 0;
+						for (int i = 0; i < 32; ++i) {
+							if (bitviews & (1u << i)) {
+								views[j] = i;
+								if (++j == maxPixelViews)
+									break;
+							}
+						}
+						while (j < 4)
+							views[j++] = 255;
+					} else
+						views = ViewsID(255, 255, 255, 255);
+				}
+			}
+		}
+
+		// remember sub-resolution estimates for next iteration
+		if (scaleNumber > 0) {
+			lowResDepthMap = depthData.depthMap;
+			lowResNormalMap = depthData.normalMap;
+			lowResViewsMap = depthData.viewsMap;
+		}
+	}
+	if (numNonFinite)
+		VERBOSE("error: OpenCL PatchMatch: %u non-finite values in depth-map %u", (unsigned)numNonFinite, depthData.GetView().GetID());
+
+	// apply ignore mask
+	if (bMasked)
+		depthData.ApplyIgnoreMask(mask);
+
+	++impl->numDepthMaps;
+	impl->longestBandMs = MAXF(impl->longestBandMs, impl->longestBandMsDepthMap);
+	DEBUG_EXTRA("Depth-map for image %3u %s: %dx%d, longest band %.0f ms (%s)", depthData.images.front().GetID(),
+		depthData.images.GetSize() > 2 ?
+		String::FormatString("estimated using %2u images", depthData.images.size()-1).c_str() :
+		String::FormatString("with image %3u estimated", depthData.images[1].GetID()).c_str(),
+		depthData.depthMap.cols, depthData.depthMap.rows, impl->longestBandMsDepthMap, TD_TIMER_GET_FMT().c_str());
+	return true;
 }
 /*----------------------------------------------------------------*/
+
+#pragma pop_macro("VERBOSE")
 
 #endif // _USE_OPENCL
