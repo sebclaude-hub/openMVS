@@ -48,7 +48,7 @@
 // uniform in [0,1) on a 2^-24 grid) instead of curand; the helpers drawing from it are never contracted
 // and take correctly rounded square roots, so a host reference draws the same numbers.
 //
-// Build options of the PatchMatch kernels (InitializeScore, FilterPlanes; one program per pair):
+// Build options of the PatchMatch kernels (InitializeScore, ProcessPixel, FilterPlanes; one program per pair):
 //   -DNUM_VIEWS=n  the number of neighbor views (required, else only ScoreSamples is built)
 //   -DGEOM=0|1     add the geometric consistency of the neighbor depth-maps to the costs
 // Build options (negative tests only, never in production):
@@ -56,6 +56,7 @@
 //   -DGEGENPROBE_GEO=1    the depth-maps sampled without the texel-center offset
 //   -DGEGENPROBE_RNG=1    the random seed 1235 instead of 1234
 //   -DGEGENPROBE_FILTER=1 FilterPlanes ignores the cost threshold (drops only planes without depth)
+//   -DGEGENPROBE_SMOOTH=1 ProcessPixel lowers the cost on the smoothed plane by 0.1 instead of 0.2
 
 #ifndef GEOM
 #define GEOM 0
@@ -71,6 +72,9 @@
 #endif
 #ifndef GEGENPROBE_FILTER
 #define GEGENPROBE_FILTER 0
+#endif
+#ifndef GEGENPROBE_SMOOTH
+#define GEGENPROBE_SMOOTH 0
 #endif
 
 
@@ -508,6 +512,350 @@ __kernel void FilterPlanes(__constant const View* views, __constant const Params
 		planes[idx] = (float4)(0.f);
 		selectedViews[idx] = 0;
 	}
+}
+
+// P R O C E S S   P I X E L ///////////////////////////////////////
+
+#define NUM_SAMPLES 32 // the Monte-Carlo draws of the view selection
+
+// the smoothness coupling of ProcessPixel (PatchMatchCUDA.cu, docs/design/PatchMatchSmoothness.md)
+#if GEGENPROBE_SMOOTH
+#define smoothBonus 0.1f
+#else
+#define smoothBonus 0.2f // the cost reduction of a hypothesis on the smoothed plane
+#endif
+#define smoothSigmaDepth (-1.f / (2.f * 0.02f * 0.02f)) // distance to the smoothed plane relative to the depth
+#define smoothAngleNormal (13.f * M_PI_F / 180.f) // normal sigma 13 deg
+#define smoothSigmaNormal (2.f * (-1.f / (2.f * smoothAngleNormal * smoothAngleNormal))) // applied to 1-cos
+#define smoothSigmaTexture (-1.f / 0.0025f) // weight of the normal agreement by the texture of the reference patch
+#define smoothSigmaConf (-1.f / (2.f * 0.3f * 0.3f)) // neighbor weight: confidence from its cost
+
+inline float Dot3(const float3 a, const float3 b)
+{
+	#pragma OPENCL FP_CONTRACT OFF
+	return a.x * b.x + (a.y * b.y + a.z * b.z); // the host's Eigen order
+}
+
+// componentwise a/b, correctly rounded
+inline float3 Div3(const float3 a, const float b)
+{
+	return (float3)(div_cr(a.x, b), div_cr(a.y, b), div_cr(a.z, b));
+}
+
+// SEACAVE::InterpolatePlaneDepth, pinhole: the depth at pixel (x, y) of the plane through the neighbor pixel
+// (nx, ny) at depth nDepth with the given normal; a neighbor on the same column or row is intersected in
+// that slice, any other one along the ray through (x, y); nDepth if the plane is parallel to the ray or the
+// depth falls outside [dMin, dMax]
+float InterpolatePlaneDepth(__constant const View* ref, const int x, const int y, const int nx, const int ny,
+	const float nDepth, const float3 n, const float dMin, const float dMax)
+{
+	#pragma OPENCL FP_CONTRACT OFF
+	float num, denom;
+	if (x == nx) {
+		const float rayY = div_cr((float)y - ref->cy, ref->fy);
+		const float nRayY = div_cr((float)ny - ref->cy, ref->fy);
+		denom = n.z + rayY * n.y;
+		num = nDepth * (n.z + nRayY * n.y);
+	} else if (y == ny) {
+		const float rayX = div_cr((float)x - ref->cx, ref->fx);
+		const float nRayX = div_cr((float)nx - ref->cx, ref->fx);
+		denom = n.z + rayX * n.x;
+		num = nDepth * (n.z + nRayX * n.x);
+	} else {
+		num = Dot3(n, (float3)(div_cr(nDepth * ((float)nx - ref->cx), ref->fx), div_cr(nDepth * ((float)ny - ref->cy), ref->fy), nDepth));
+		denom = Dot3(n, (float3)(div_cr((float)x - ref->cx, ref->fx), div_cr((float)y - ref->cy, ref->fy), 1.f));
+	}
+	if (fabs(denom) < FLT_EPSILON)
+		return nDepth;
+	const float depth = div_cr(num, denom);
+	return depth >= dMin && depth <= dMax ? depth : nDepth;
+}
+
+// AggregateMultiViewScores: the mean cost over the NUM_SAMPLES view draws
+inline float AggregateMultiViewScores(const uint* viewWeights, const float* costVector)
+{
+	#pragma OPENCL FP_CONTRACT OFF
+	float cost = 0.f;
+	for (int i = 0; i < NUM_VIEWS; ++i)
+		if (viewWeights[i])
+			cost += (float)viewWeights[i] * costVector[i];
+	return cost * (1.f / NUM_SAMPLES); // a power of 2: the same as the division
+}
+
+// SmoothnessFactor: the factor scaling the aggregated cost of a plane by its agreement with the smoothed plane
+// of the pixel (its point Xs on the pixel ray (u, v, 1), its normal ns, the pixel's normal sigma)
+inline float SmoothnessFactor(const float u, const float v, const float3 Xs, const float3 ns, const float sigmaNormal, const float4 plane)
+{
+	#pragma OPENCL FP_CONTRACT OFF
+	const float depth = plane.w;
+	const float d = div_cr(Dot3(ns, (float3)(u * depth, v * depth, depth) - Xs), depth);
+	return 1.f - smoothBonus * exp(d * d * smoothSigmaDepth + (1.f - Dot3(ns, plane.xyz)) * sigmaNormal);
+}
+
+// GeneratePerturbedDepth: uniform in the intersection of [(1-p)d, (1+p)d] with the depth range
+inline float PerturbedDepth(const float depth, __constant const Params* params, uint* rs)
+{
+	#pragma OPENCL FP_CONTRACT OFF
+	const float perturbation = 0.005f;
+	const float lo = fmax((1.f - perturbation) * depth, params->fDepthMin);
+	const float hi = fmin((1.f + perturbation) * depth, params->fDepthMax);
+	return lo + RandUniform(rs) * (hi - lo);
+}
+
+// GeneratePerturbedNormal: Rodrigues rotation of the normal around a random axis by a random angle in
+// [-0.005*pi, 0.005*pi]; the normal itself if the rotated one does not face the camera
+float3 PerturbedNormal(const float u, const float v, const float3 n, uint* rs)
+{
+	#pragma OPENCL FP_CONTRACT OFF
+	const float theta = (RandUniform(rs) - 0.5f) * (0.01f * M_PI_F);
+	// sin and cos as Taylor polynomials: |theta| <= 0.005*pi, where the next terms (theta^7/5040, theta^8/40320)
+	// are below 1e-16, so both are (almost always) correctly rounded; the device's sin/cos do not link under
+	// rusticl with an unpatched libclc ("nir_shader not fully linked", Mesa 26.2)
+	const float t2 = theta * theta;
+	const float sinT = theta + theta * t2 * (-1.f / 6.f + t2 * (1.f / 120.f));
+	const float cosT = 1.f + t2 * (-0.5f + t2 * (1.f / 24.f - t2 * (1.f / 720.f)));
+	const float3 a = RandomUnitVector(rs);
+	const float aDotN = Dot3(a, n);
+	const float3 axn = (float3)(a.y * n.z - a.z * n.y, a.z * n.x - a.x * n.z, a.x * n.y - a.y * n.x);
+	const float k = aDotN * (1.f - cosT);
+	const float3 np = (n * cosT + axn * sinT) + a * k;
+	return DotRay(np, u, v) >= 0.f ? n : np;
+}
+
+// SEACAVE::NormalFromDepthGradient, pinhole, normalized as Eigen does
+float3 NormalFromDepthGradient(__constant const View* ref, const int x, const int y, const float depth, const float gx, const float gy)
+{
+	#pragma OPENCL FP_CONTRACT OFF
+	const float3 n = (float3)(ref->fx * gx, ref->fy * gy, ((ref->cx - (float)x) * gx + (ref->cy - (float)y) * gy) - depth);
+	const float sq = Dot3(n, n);
+	return sq > 0.f ? Div3(n, sqrt_cr(sq)) : n;
+}
+
+// ProcessPixel (PatchMatchCUDA.cu, ACMH): one work-item per pixel of the given color ((x + y + parity) even,
+// parity 0 = black) of the rows y0 + get_global_id(1); reads planes, costs and selectedViews of the other
+// color only, so the result depends neither on the bands nor on their order
+__kernel void ProcessPixel(__constant const View* views, __constant const Params* params,
+	__read_only image2d_array_t images, __read_only image2d_array_t depths, __global float4* planes,
+	__global const float* lowDepths, __global float* costs, __global uint* randStates, __global uint* selectedViews,
+	const int iter, const int parity, const int y0)
+{
+	#pragma OPENCL FP_CONTRACT OFF
+	__constant const View* ref = views;
+	const int width = ref->width, height = ref->height;
+	const int y = y0 + (int)get_global_id(1);
+	const int x = 2 * (int)get_global_id(0) + ((y + parity) & 1);
+	if (x >= width || y >= height)
+		return;
+	const int idx = y * width + x;
+	uint rs = randStates[idx];
+	const float lowDepth = params->bLowResProcessed ? lowDepths[idx] : 0.f;
+	RefPatchCache cache;
+	ComputeRefPatchCache(images, ref->imageLayer, width, height, x, y, &cache);
+	float u, v, ifx, ify;
+	RefRayFrame(ref, x, y, &u, &v, &ifx, &ify);
+
+	// adaptive sampling: per direction (0 up, 1 down, 2 left, 3 right: near, 7 samples in a widening wedge;
+	// 4..7 the same far, 11 samples on the axis at 3, 5, .., 23) the neighbor of the lowest cost; its plane,
+	// moved to this pixel, scored against every view
+	const int neighborPositions[4] = {idx - width, idx + width, idx - 1, idx + 1};
+	bool valid[8];
+	int positions[8];
+	float neighborDepths[8];
+	float costArray[8][NUM_VIEWS];
+	for (int posId = 0; posId < 8; ++posId) {
+		const int axis = posId & 3;
+		const int ax = axis == 2 ? -1 : axis == 3 ? 1 : 0, ay = axis == 0 ? -1 : axis == 1 ? 1 : 0;
+		const int numSamples = posId < 4 ? 7 : 11;
+		int bestX = 0, bestY = 0;
+		float bestConf = FLT_MAX;
+		for (int k = 0; k < numSamples; ++k) {
+			// the CUDA table dirs: near (lateral 0, -1, 1, -2, 2, -3, 3 at distance 1, 2, 2, 3, 3, 4, 4), far
+			const int m = (k + 1) >> 1;
+			const int along = posId < 4 ? m + 1 : 3 + 2 * k;
+			const int lateral = posId < 4 ? ((k & 1) ? -m : m) : 0;
+			const int nx = x + ax * along + (ax == 0 ? lateral : 0);
+			const int ny = y + ay * along + (ay == 0 ? lateral : 0);
+			if (!(nx >= 0 && ny >= 0 && nx < width && ny < height))
+				continue;
+			const float nconf = costs[ny * width + nx];
+			if (bestConf > nconf) {
+				bestX = nx;
+				bestY = ny;
+				bestConf = nconf;
+			}
+		}
+		valid[posId] = bestConf < FLT_MAX;
+		if (valid[posId]) {
+			positions[posId] = bestY * width + bestX;
+			float4 plane = planes[positions[posId]];
+			plane.w = InterpolatePlaneDepth(ref, x, y, bestX, bestY, plane.w, plane.xyz, params->fDepthMin, params->fDepthMax);
+			neighborDepths[posId] = plane.w;
+			MultiViewScorePlane(&cache, ifx, ify, u, v, views, images, depths, plane, lowDepth, costArray[posId]);
+		}
+	}
+
+	// multi-hypothesis view selection
+	float viewSelectionPriors[NUM_VIEWS];
+	for (int i = 0; i < NUM_VIEWS; ++i)
+		viewSelectionPriors[i] = 0.f;
+	for (int posId = 0; posId < 4; ++posId) {
+		if (valid[posId]) {
+			const uint selectedView = selectedViews[neighborPositions[posId]];
+			for (int i = 0; i < NUM_VIEWS; ++i)
+				viewSelectionPriors[i] += (selectedView >> i) & 1u ? 0.9f : 0.1f;
+		}
+	}
+	float samplingProbs[NUM_VIEWS];
+	const float thCost = 0.8f * exp(((float)iter * (float)iter) * (1.f / (-2.f * 4.f * 4.f))); // a power of 2
+	for (int i = 0; i < NUM_VIEWS; ++i) {
+		float sumW = 0.f;
+		uint count = 0, countBad = 0;
+		for (int posId = 0; posId < 8; ++posId) {
+			if (valid[posId]) {
+				const float c = costArray[posId][i];
+				if (c < thCost) {
+					sumW += exp(div_cr(c * c, -2.f * 0.3f * 0.3f));
+					++count;
+				} else if (c >= fBadCost) {
+					++countBad;
+				}
+			}
+		}
+		if (count > 2 && countBad < 3)
+			samplingProbs[i] = div_cr(viewSelectionPriors[i] * sumW, (float)count);
+		else if (countBad < 3)
+			samplingProbs[i] = viewSelectionPriors[i] * exp(div_cr(thCost * thCost, -2.f * 0.4f * 0.4f));
+		else
+			samplingProbs[i] = 0.f;
+	}
+	{
+		// PDF2CDF
+		float probSum = 0.f;
+		for (int i = 0; i < NUM_VIEWS; ++i)
+			probSum += samplingProbs[i];
+		const float invProbSum = probSum == 0.f ? INFINITY : div_cr(1.f, probSum); // 1/0 as on the host
+		float sumProb = 0.f;
+		for (int i = 0; i < NUM_VIEWS - 1; ++i) {
+			sumProb += samplingProbs[i] * invProbSum;
+			samplingProbs[i] = sumProb;
+		}
+		samplingProbs[NUM_VIEWS - 1] = 1.f;
+	}
+	uint viewWeights[NUM_VIEWS];
+	for (int i = 0; i < NUM_VIEWS; ++i)
+		viewWeights[i] = 0;
+	for (int sample = 0; sample < NUM_SAMPLES; ++sample) {
+		const float randProb = RandUniform(&rs);
+		bool found = false; // the first view of the CDF above the draw (a selection chain instead of a break)
+		for (int i = 0; i < NUM_VIEWS; ++i) {
+			const bool hit = !found && samplingProbs[i] > randProb;
+			viewWeights[i] += hit ? 1u : 0u;
+			found = found || hit;
+		}
+	}
+
+	// the smoothed plane of the pixel from its 4 adjacent neighbors (other color), if it has one
+	bool bSmooth = false;
+	float3 smoothX = (float3)(0.f), smoothNormal = (float3)(0.f);
+	float smoothSigmaN = 0.f;
+	{
+		const float refPix = TEXEL(images, ref->imageLayer, x, y);
+		float3 sumN = (float3)(0.f), sumX = (float3)(0.f);
+		float sumW = 0.f;
+		for (int posId = 0; posId < 4; ++posId) {
+			if (!valid[posId])
+				continue;
+			const float4 nbPlane = planes[neighborPositions[posId]];
+			if (nbPlane.w <= 0.f)
+				continue;
+			const int nc = x + (posId == 2 ? -1 : posId == 3 ? 1 : 0), nr = y + (posId == 0 ? -1 : posId == 1 ? 1 : 0);
+			const float dc = TEXEL(images, ref->imageLayer, nc, nr) - refPix;
+			const float nCost = costs[neighborPositions[posId]];
+			const float w = exp(dc * dc * sigmaColor + nCost * nCost * smoothSigmaConf);
+			sumW += w;
+			sumN += nbPlane.xyz * w;
+			const float dw = nbPlane.w * w;
+			sumX += (float3)(div_cr((float)nc - ref->cx, ref->fx) * dw, div_cr((float)nr - ref->cy, ref->fy) * dw, dw);
+		}
+		const float normN = sqrt_cr(Dot3(sumN, sumN));
+		if (sumW > 1e-4f && normN > 1e-3f * sumW) {
+			smoothNormal = Div3(sumN, normN);
+			const float nRay = DotRay(smoothNormal, u, v);
+			if (nRay < -1e-2f) {
+				const float depthSmooth = div_cr(Dot3(smoothNormal, Div3(sumX, sumW)), nRay);
+				smoothX = (float3)(u * depthSmooth, v * depthSmooth, depthSmooth);
+				smoothSigmaN = smoothSigmaNormal * exp(cache.varRef * smoothSigmaTexture);
+				bSmooth = depthSmooth > 0.f;
+			}
+		}
+	}
+
+	// propagate the best neighbor plane
+	float4 plane = planes[idx];
+	uint newSelectedViews = 0;
+	for (int i = 0; i < NUM_VIEWS; ++i)
+		if (viewWeights[i])
+			newSelectedViews |= 1u << i;
+	float minCost = FLT_MAX;
+	int minCostIdx = 0;
+	for (int posId = 0; posId < 8; ++posId) {
+		float finalCost = FLT_MAX;
+		if (valid[posId]) {
+			finalCost = AggregateMultiViewScores(viewWeights, costArray[posId]);
+			if (bSmooth) {
+				float4 nbPlane = planes[positions[posId]];
+				nbPlane.w = neighborDepths[posId];
+				finalCost *= SmoothnessFactor(u, v, smoothX, smoothNormal, smoothSigmaN, nbPlane);
+			}
+		}
+		// FindMinIndex: the first minimum (posId 0 starts as the minimum, even if invalid)
+		if (posId == 0 || minCost > finalCost) {
+			minCost = finalCost;
+			minCostIdx = posId;
+		}
+	}
+	float costVector[NUM_VIEWS];
+	MultiViewScorePlane(&cache, ifx, ify, u, v, views, images, depths, plane, lowDepth, costVector);
+	float cost = AggregateMultiViewScores(viewWeights, costVector);
+	if (bSmooth)
+		cost *= SmoothnessFactor(u, v, smoothX, smoothNormal, smoothSigmaN, plane);
+	if (minCost < cost) {
+		plane = planes[positions[minCostIdx]];
+		plane.w = neighborDepths[minCostIdx];
+		cost = minCost;
+		selectedViews[idx] = newSelectedViews;
+	}
+	const float depth = plane.w;
+
+	// refine the estimate: perturbed depth, perturbed normal, random normal and, with all 4 adjacent neighbors,
+	// the normal of the depth plane through them
+	const float depthPerturbed = PerturbedDepth(depth, params, &rs);
+	const float3 normal = plane.xyz;
+	const float3 perturbedNormal = PerturbedNormal(u, v, normal, &rs);
+	const float3 normalRand = RandomNormal(u, v, &rs);
+	int numValidPlanes = 3;
+	float3 surfaceNormal = (float3)(0.f);
+	if (valid[0] && valid[1] && valid[2] && valid[3]) {
+		// DepthPlaneFit over the offsets (0,-1), (0,1), (-1,0), (1,0): the gradient is half the central difference
+		const float d0 = planes[neighborPositions[0]].w - depth, d1 = planes[neighborPositions[1]].w - depth;
+		const float d2 = planes[neighborPositions[2]].w - depth, d3 = planes[neighborPositions[3]].w - depth;
+		surfaceNormal = NormalFromDepthGradient(ref, x, y, depth, (d3 - d2) * 0.5f, (d1 - d0) * 0.5f);
+		numValidPlanes = 4;
+	}
+	for (int i = 0; i < numValidPlanes; ++i) {
+		const float4 newPlane = i == 0 ? (float4)(normal, depthPerturbed) : (float4)(i == 1 ? perturbedNormal : i == 2 ? normalRand : surfaceNormal, depth);
+		MultiViewScorePlane(&cache, ifx, ify, u, v, views, images, depths, newPlane, lowDepth, costVector);
+		float costPlane = AggregateMultiViewScores(viewWeights, costVector);
+		if (bSmooth)
+			costPlane *= SmoothnessFactor(u, v, smoothX, smoothNormal, smoothSigmaN, newPlane);
+		if (cost > costPlane) {
+			cost = costPlane;
+			plane = newPlane;
+		}
+	}
+	planes[idx] = plane;
+	costs[idx] = cost;
+	randStates[idx] = rs;
 }
 
 #endif // NUM_VIEWS
