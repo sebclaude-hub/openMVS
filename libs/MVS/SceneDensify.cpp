@@ -34,6 +34,7 @@
 #include "SceneDensify.h"
 #include "PatchMatchCUDA.h"
 #include "PatchMatchMetal.h"
+#include "PatchMatchCL.h"
 #include "DMapCache.h"
 #include "ConfidenceRefine.h"
 #include "ConfidenceGPU.h"
@@ -191,6 +192,10 @@ DepthMapsData::DepthMapsData(Scene& _scene)
 	, pmMetalNextIdx((Thread::safe_t)-1)
 	, pmMetalEpoch(0)
 	#endif // _USE_METAL
+	#ifdef _USE_OPENCL
+	, pmCLNextIdx((Thread::safe_t)-1)
+	, pmCLEpoch(0)
+	#endif // _USE_OPENCL
 {
 } // constructor
 
@@ -290,6 +295,42 @@ void DepthMapsData::ReinitMetalPoolForGeom()
 	Thread::safeInc(pmMetalEpoch);
 }
 #endif // _USE_METAL
+
+#ifdef _USE_OPENCL
+bool DepthMapsData::AllocateCLPool(unsigned poolSize)
+{
+	ASSERT(pmCLPool.empty());
+	if (poolSize == 0)
+		poolSize = 1;
+	// the first instance proves that a device is there and the kernels build
+	auto probe = std::make_unique<MVS::CL::PatchMatch>();
+	if (!probe->IsValid())
+		return false;
+	probe->Init(false);
+	pmCLPool.reserve(poolSize);
+	pmCLPool.emplace_back(std::move(probe));
+	for (unsigned k = 1; k < poolSize; ++k) {
+		auto pm = std::make_unique<MVS::CL::PatchMatch>();
+		// an additional instance failing is unexpected (resource exhaustion): stop growing
+		if (!pm->IsValid())
+			break;
+		pm->Init(false);
+		pmCLPool.emplace_back(std::move(pm));
+	}
+	pmCLNextIdx = (Thread::safe_t)-1;
+	return true;
+}
+
+void DepthMapsData::ReinitCLPoolForGeom()
+{
+	for (auto& pm : pmCLPool) {
+		pm->Release();
+		pm->Init(true);
+	}
+	pmCLNextIdx = (Thread::safe_t)-1;
+	Thread::safeInc(pmCLEpoch);
+}
+#endif // _USE_OPENCL
 /*----------------------------------------------------------------*/
 
 // compute visibility for the reference image (the first image in "images")
@@ -837,6 +878,22 @@ bool DepthMapsData::EstimateDepthMap(IIndex idxImage, int nGeometricIter)
 		return true;
 	}
 	#endif // _USE_METAL
+
+	#ifdef _USE_OPENCL
+	if (!pmCLPool.empty()) {
+		// claim a pool slot as for CUDA above; the OpenCL backend has no fused confidence yet, and
+		// a depth-map it cannot estimate (spherical views, images beyond the device limits) falls
+		// through to the CPU
+		static thread_local int s_slotCL = -1;
+		static thread_local Thread::safe_t s_epochCL = (Thread::safe_t)-1;
+		if (!ISINSIDE(s_slotCL, 0, (int)pmCLPool.size()) || s_epochCL != pmCLEpoch) {
+			s_slotCL = (int)(Thread::safeInc(pmCLNextIdx) % (Thread::safe_t)pmCLPool.size());
+			s_epochCL = pmCLEpoch;
+		}
+		if (pmCLPool[s_slotCL]->EstimateDepthMap(scene.platforms, arrDepthData[idxImage]))
+			return true;
+	}
+	#endif // _USE_OPENCL
 
 	if (arrDepthData[idxImage].GetView().IsSpherical())
 		return EstimateDepthMapCPU<Spherical>(idxImage, nGeometricIter);
@@ -3380,20 +3437,29 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 				imageCache.GetMaxMemory()/1024/1024, allImagesMemory/1024/1024, TD_TIMER_GET_FMT().c_str());
 	}
 
-	#if defined(_USE_CUDA) || defined(_USE_METAL)
+	#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
 	// One PatchMatch instance per worker thread; host-side prep (image upload,
 	// depth-prior packing, result unpack) parallelizes across the worker pool while
 	// the backend serializes the kernel launches as needed (CUDA via the cudaEvent_t
 	// chain). The GPU backend (CUDA on Windows/Linux, Metal on Apple) is selected by
 	// the shared --gpu-device param (-1 GPU, -2/cpu/empty CPU).
 	if (!SEACAVE::CUDA::isCpuRequested(SEACAVE::CUDA::desiredDeviceIDs) && data.nFusionMode >= 0) {
+		#ifdef _USE_OPENCL
+		// a single worker until the device memory of several is budgeted
+		const unsigned poolSize = 1u;
+		#else
 		const unsigned poolSize = (nMaxThreads > 1)
 			? DenseWorkerPoolSize(MAXF(OPTDENSE::nPatchMatchCUDAInstances, 1u), nMaxThreads, images, data.images, data.depthMaps.arrDepthData, data.depthMaps.imageCache.GetFreeMemory())
 			: 1u;
+		#endif
 		#ifdef _USE_CUDA
 		const bool bAllocatedPool = data.depthMaps.AllocateCudaPool(poolSize);
 		if (!bAllocatedPool)
 			VERBOSE("WARNING: no usable CUDA device; using CPU depth-map estimation");
+		#elif defined(_USE_OPENCL)
+		const bool bAllocatedPool = data.depthMaps.AllocateCLPool(poolSize);
+		if (!bAllocatedPool)
+			VERBOSE("WARNING: no usable OpenCL device; using CPU depth-map estimation");
 		#else
 		const bool bAllocatedPool = SEACAVE::METAL::isRuntimeAvailable() && data.depthMaps.AllocateMetalPool(poolSize);
 		if (!bAllocatedPool)
@@ -3406,12 +3472,14 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 			data.nDenseWorkers = poolSize;
 			#ifdef _USE_CUDA
 			VERBOSE("Using CUDA compute backend for depth-map estimation (%u workers)", poolSize);
+			#elif defined(_USE_OPENCL)
+			VERBOSE("Using OpenCL compute backend for depth-map estimation (%u workers)", poolSize);
 			#else
 			VERBOSE("Using Metal compute backend for depth-map estimation (%u workers)", poolSize);
 			#endif
 		}
 	}
-	#endif // _USE_CUDA || _USE_METAL
+	#endif // _USE_CUDA || _USE_METAL || _USE_OPENCL
 
 	// resolve the ADJUST_CONFIDENCE_AUTO default now that the estimation backend is known: the
 	// confidence recalibration is enabled by default only when it is nearly free, i.e. when a GPU
@@ -3475,6 +3543,10 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 		if (!data.depthMaps.pmMetalPool.empty() && OPTDENSE::nEstimationGeometricIters)
 			data.depthMaps.ReinitMetalPoolForGeom();
 		#endif // _USE_METAL
+		#ifdef _USE_OPENCL
+		if (!data.depthMaps.pmCLPool.empty() && OPTDENSE::nEstimationGeometricIters)
+			data.depthMaps.ReinitCLPoolForGeom();
+		#endif // _USE_OPENCL
 		while (++data.nEstimationGeometricIter < (int)OPTDENSE::nEstimationGeometricIters) {
 			// initialize the queue of images to be geometric processed
 			if (data.nEstimationGeometricIter+1 == (int)OPTDENSE::nEstimationGeometricIters)
@@ -3603,6 +3675,9 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 	#endif
 	#ifdef _USE_METAL
 	data.depthMaps.pmMetalPool.clear();
+	#endif
+	#ifdef _USE_OPENCL
+	data.depthMaps.pmCLPool.clear();
 	#endif
 	return true;
 } // ComputeDepthMaps
