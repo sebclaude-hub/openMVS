@@ -32,6 +32,7 @@
 #include "../../libs/MVS.h"
 #include "../../libs/MVS/SceneRefineCommon.h"
 #include "../../libs/MVS/DMapCache.h"
+#include "../../libs/MVS/PatchMatchCL.h"
 #include "../../libs/Math/Camera/CameraUndistort.h"
 #include "Tests.h"
 #include "TestsMVS.h"
@@ -4220,5 +4221,23 @@ bool InterfaceV8Test()
 	return true;
 }
 /*----------------------------------------------------------------*/
+
+#ifdef _USE_OPENCL
+bool OpenCLBackendTest()
+{
+	if (!CL::IsDeviceAvailable()) {
+		VERBOSE("OpenCLBackendTest skipped: no OpenCL GPU device (with Mesa rusticl set RUSTICL_ENABLE=radeonsi)");
+		return true;
+	}
+	const CL::PatchMatch pm;
+	if (!pm.IsValid()) {
+		VERBOSE("ERROR: OpenCLBackendTest: a device is there, but the OpenCL PatchMatch kernels do not build!");
+		return false;
+	}
+	VERBOSE("OpenCLBackendTest passed");
+	return true;
+}
+/*----------------------------------------------------------------*/
+#endif // _USE_OPENCL
 
 } // namespace MVS

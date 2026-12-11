@@ -138,6 +138,12 @@ bool UnitTests()
 		VERBOSE("ERROR: ImageResizeCameraTest failed!");
 		return false;
 	}
+	#ifdef _USE_OPENCL
+	if (!MVS::OpenCLBackendTest()) {
+		VERBOSE("ERROR: OpenCLBackendTest failed!");
+		return false;
+	}
+	#endif
 	#ifdef _IMAGE_HEIF
 	// the reader's own semantics are tested next to the reader, in libs/IO/ImageHEIF.cpp
 	if (!CImageHEIF::Test(MAKE_PATH("images"))) {
