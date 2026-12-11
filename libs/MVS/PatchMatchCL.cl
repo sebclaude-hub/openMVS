@@ -44,15 +44,33 @@
 // Images and depth-maps are image2d_array_t (CL_R/CL_FLOAT, one layer per view, the size of the largest
 // view), bilinearly interpolated in software with the clamping of each view's own size.
 //
+// Random numbers: a 32-bit PCG per pixel as in PatchMatchMetal.metal (seeded x*1973 + y*9277 + 1234,
+// uniform in [0,1) on a 2^-24 grid) instead of curand; the helpers drawing from it are never contracted
+// and take correctly rounded square roots, so a host reference draws the same numbers.
+//
+// Build options of the PatchMatch kernels (InitializeScore, FilterPlanes; one program per pair):
+//   -DNUM_VIEWS=n  the number of neighbor views (required, else only ScoreSamples is built)
+//   -DGEOM=0|1     add the geometric consistency of the neighbor depth-maps to the costs
 // Build options (negative tests only, never in production):
 //   -DGEGENPROBE_PHOTO=1  the color sigma of the bilateral weights 0.1 instead of 25/255
 //   -DGEGENPROBE_GEO=1    the depth-maps sampled without the texel-center offset
+//   -DGEGENPROBE_RNG=1    the random seed 1235 instead of 1234
+//   -DGEGENPROBE_FILTER=1 FilterPlanes ignores the cost threshold (drops only planes without depth)
 
+#ifndef GEOM
+#define GEOM 0
+#endif
 #ifndef GEGENPROBE_PHOTO
 #define GEGENPROBE_PHOTO 0
 #endif
 #ifndef GEGENPROBE_GEO
 #define GEGENPROBE_GEO 0
+#endif
+#ifndef GEGENPROBE_RNG
+#define GEGENPROBE_RNG 0
+#endif
+#ifndef GEGENPROBE_FILTER
+#define GEGENPROBE_FILTER 0
 #endif
 
 
@@ -331,3 +349,165 @@ __kernel void ScoreSamples(__constant const View* views, const int nViews, __rea
 		o[(i - 1) * 2 + 1] = GeometricConsistencyWeight(ref->fx, ref->fy, u, v, views + i, depths, plane.w);
 	}
 }
+
+
+#ifdef NUM_VIEWS
+
+// P A T C H M A T C H /////////////////////////////////////////////
+
+// the parameters of a pyramid level (PatchMatchCUDA Params; the image size is the reference view's)
+typedef struct {
+	float fDepthMin, fDepthMax;
+	int nInitTopK; // the number of best views averaged by InitializeScore, in [1, NUM_VIEWS]
+	int bLowResProcessed; // lowDepths holds the depths of the previous level (the prior)
+	float fThresholdKeepCost; // FilterPlanes: planes with a cost from here up are dropped
+} Params;
+
+// the random state of a pixel, as curand_init(1234, y, x) of the CUDA kernel is seeded in the Metal one
+inline uint RandInit(const int x, const int y)
+{
+	return (uint)x * 1973u + (uint)y * 9277u + (1234u + GEGENPROBE_RNG);
+}
+
+// the next uniform number in [0,1) (curand_uniform: (0,1]), 24 bits, so exact in float
+inline float RandUniform(uint* state)
+{
+	const uint s = *state * 747796405u + 2891336453u;
+	*state = s;
+	const uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+	return (float)(((w >> 22u) ^ w) & 0x00FFFFFFu) * 5.9604644775390625e-8f; // 2^-24
+}
+
+// sqrt(x) correctly rounded for x > 0 (the device's sqrt may be 1 ulp off): one Newton step on the exact
+// residual
+inline float sqrt_cr(const float x)
+{
+	const float s = sqrt(x);
+	const float r = fma(-s, s, x);
+	return fma(r, 0.5f / s, s);
+}
+
+// n^T*ray of a normal and the viewing ray (u, v, 1) of the pixel, summed as the host's Eigen dot product
+inline float DotRay(const float3 n, const float u, const float v)
+{
+	#pragma OPENCL FP_CONTRACT OFF
+	return n.x * u + (n.y * v + n.z);
+}
+
+// GenerateRandomUnitVector: Marsaglia's method on the unit sphere
+float3 RandomUnitVector(uint* rs)
+{
+	#pragma OPENCL FP_CONTRACT OFF
+	float q1, q2, s;
+	do {
+		q1 = 2.f * RandUniform(rs) - 1.f;
+		q2 = 2.f * RandUniform(rs) - 1.f;
+		s = q1 * q1 + q2 * q2;
+	} while (s >= 1.f);
+	const float sq = sqrt_cr(1.f - s);
+	return (float3)(2.f * q1 * sq, 2.f * q2 * sq, 1.f - 2.f * s);
+}
+
+// GenerateRandomNormal: a random normal facing the camera along the viewing ray (u, v, 1)
+float3 RandomNormal(const float u, const float v, uint* rs)
+{
+	const float3 n = RandomUnitVector(rs);
+	return DotRay(n, u, v) > 0.f ? -n : n;
+}
+
+// MultiViewScorePlane (pinhole views): the cost of the plane against every neighbor view, plus 0.1 times
+// the geometric consistency weight if GEOM
+void MultiViewScorePlane(const RefPatchCache* cache, const float ifx, const float ify, const float u, const float v,
+	__constant const View* views, __read_only image2d_array_t images, __read_only image2d_array_t depths,
+	const float4 plane, const float lowDepth, float* costVector)
+{
+	#pragma OPENCL FP_CONTRACT OFF
+	for (int i = 0; i < NUM_VIEWS; ++i)
+		costVector[i] = ScorePlane(cache, ifx, ify, u, v, views + 1 + i, images, plane, lowDepth);
+	#if GEOM
+	for (int i = 0; i < NUM_VIEWS; ++i)
+		costVector[i] += 0.1f * GeometricConsistencyWeight(views->fx, views->fy, u, v, views + 1 + i, depths, plane.w);
+	#endif
+}
+
+
+// K E R N E L S ///////////////////////////////////////////////////
+
+// InitializeScore: one work-item per pixel of the rows y0 + get_global_id(1); a plane without depth gets a
+// random one (depth uniform in the depth range), a plane facing away from the camera a random normal; the
+// cost is the mean of the nInitTopK best views, selectedViews the views not worse than the nInitTopK-th
+__kernel void InitializeScore(__constant const View* views, __constant const Params* params,
+	__read_only image2d_array_t images, __read_only image2d_array_t depths, __global float4* planes,
+	__global const float* lowDepths, __global float* costs, __global uint* randStates, __global uint* selectedViews,
+	const int y0)
+{
+	#pragma OPENCL FP_CONTRACT OFF
+	__constant const View* ref = views;
+	const int x = get_global_id(0), y = y0 + (int)get_global_id(1);
+	if (x >= ref->width || y >= ref->height)
+		return;
+	const int idx = y * ref->width + x;
+	const float lowDepth = params->bLowResProcessed ? lowDepths[idx] : 0.f;
+	RefPatchCache cache;
+	ComputeRefPatchCache(images, ref->imageLayer, ref->width, ref->height, x, y, &cache);
+	float u, v, ifx, ify;
+	RefRayFrame(ref, x, y, &u, &v, &ifx, &ify);
+	uint rs = RandInit(x, y);
+	float4 plane = planes[idx];
+	if (plane.w <= 0.f) {
+		plane.xyz = RandomNormal(u, v, &rs);
+		plane.w = RandUniform(&rs) * (params->fDepthMax - params->fDepthMin) + params->fDepthMin;
+	} else if (DotRay(plane.xyz, u, v) >= 0.f) {
+		plane.xyz = RandomNormal(u, v, &rs);
+	}
+	float costVector[NUM_VIEWS];
+	MultiViewScorePlane(&cache, ifx, ify, u, v, views, images, depths, plane, lowDepth, costVector);
+	// the costs in ascending order (a bubble sort of fixed length, so that every index is a constant)
+	float sorted[NUM_VIEWS];
+	for (int i = 0; i < NUM_VIEWS; ++i)
+		sorted[i] = costVector[i];
+	for (int n = NUM_VIEWS - 1; n > 0; --n) {
+		for (int i = 0; i < n; ++i) {
+			const float a = sorted[i], b = sorted[i + 1];
+			sorted[i] = a > b ? b : a;
+			sorted[i + 1] = a > b ? a : b;
+		}
+	}
+	const int nInitTopK = params->nInitTopK;
+	float cost = 0.f, costThreshold = 0.f;
+	for (int i = 0; i < NUM_VIEWS; ++i) {
+		if (i < nInitTopK)
+			cost += sorted[i];
+		if (i == nInitTopK - 1)
+			costThreshold = sorted[i];
+	}
+	uint selectedView = 0;
+	for (int i = 0; i < NUM_VIEWS; ++i)
+		if (costVector[i] <= costThreshold)
+			selectedView |= 1u << i;
+	planes[idx] = plane;
+	costs[idx] = div_cr(cost, (float)nInitTopK);
+	randStates[idx] = rs;
+	selectedViews[idx] = selectedView;
+}
+
+// FilterPlanes: one work-item per pixel of the rows y0 + get_global_id(1); drops the planes without depth
+// or with a cost from fThresholdKeepCost up (the cost itself stays, as in CUDA)
+__kernel void FilterPlanes(__constant const View* views, __constant const Params* params, __global float4* planes,
+	__global const float* costs, __global uint* selectedViews, const int y0)
+{
+	const int x = get_global_id(0), y = y0 + (int)get_global_id(1);
+	if (x >= views->width || y >= views->height)
+		return;
+	const int idx = y * views->width + x;
+	#if GEGENPROBE_FILTER
+	if (planes[idx].w <= 0.f) {
+	#else
+	if (planes[idx].w <= 0.f || costs[idx] >= params->fThresholdKeepCost) {
+	#endif
+		planes[idx] = (float4)(0.f);
+		selectedViews[idx] = 0;
+	}
+}
+
+#endif // NUM_VIEWS
