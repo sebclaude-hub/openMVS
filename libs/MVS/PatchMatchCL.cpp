@@ -64,11 +64,17 @@ using namespace MVS;
 
 // the row bands of a pass (entwurf 9.5): each band is its own submission, so that no submission
 // comes near the GPU watchdog (2 s on amdgpu); the band height follows the measured time of the
-// ProcessPixel bands towards the target, per program (the cost grows with the views) and reference
-// width (the cost per pixel grows with the image size: caches), shrinking at
-// once and growing by at most a quarter per band (the cost varies with the image content); the
-// first band of a program covers PATCHMATCHCL_BAND_FIRST_PIXELS*5/NUM_VIEWS pixels of the reference
-// (~200 ms for 5 views with geometric consistency at a width of 2560 on a Radeon 550X at 25 W)
+// ProcessPixel bands towards the target. The cost of a row varies with the image content (on pipes
+// up to 2.5x between the top and the bottom rows), so from the second half-iteration of a pyramid
+// level on, the measured cost per block of rows of the previous half-iteration predicts the bands
+// (on pipes within 6% for 99% of the bands); in the first half-iteration the band follows the cost
+// per pixel of the last measured band (two bands back, as two are queued), per program (the cost
+// grows with the views) and reference width (the cost per pixel grows with the image size: caches),
+// shrinking at once and growing by at most a quarter per band, so it may overshoot (pipes: up to
+// 335 ms); smaller bands there cost time (each band ends with the GPU draining, the bands of the
+// workers do not overlap: half the target in the first half-iteration +0.6% on pipes); the first band
+// of a program covers PATCHMATCHCL_BAND_FIRST_PIXELS*5/NUM_VIEWS pixels of the reference (~200 ms for
+// 5 views with geometric consistency at a width of 2560 on a Radeon 550X at 25 W)
 #define PATCHMATCHCL_BAND_TARGET_MS 200.0
 #define PATCHMATCHCL_BAND_FIRST_PIXELS (128*2560)
 #define PATCHMATCHCL_BAND_GROWTH 1.25
@@ -505,13 +511,19 @@ struct CL::PatchMatch::Impl {
 	}
 
 	// run a kernel over the rows of the reference in bands (entwurf 9.5); its last argument is the first
-	// row of the band; rowItems work-items per row; bAdapt: the band time steers the band height
-	// (ProcessPixel); at most two bands are queued, the older one is awaited before the next is sent
-	void RunBands(cl_kernel kernel, cl_uint argY0, size_t rowItems, int width, int height, bool bAdapt, double& bandPixels, bool& firstLaunch, const char* name) {
+	// row of the band; rowItems work-items per row; rowCost (ProcessPixel): the band time steers the band
+	// height; in: the cost in ms per block of PATCHMATCHCL_GROUP_Y rows of the previous pass (empty if
+	// none), out: that of this pass; at most two bands are queued, the older one is awaited before the
+	// next is sent
+	void RunBands(cl_kernel kernel, cl_uint argY0, size_t rowItems, int width, int height, double& bandPixels, bool& firstLaunch, const char* name, std::vector<float>* rowCost = NULL) {
 		const size_t local[2] = {PATCHMATCHCL_GROUP_X, PATCHMATCHCL_GROUP_Y};
 		const size_t globalX = (rowItems + PATCHMATCHCL_GROUP_X - 1) / PATCHMATCHCL_GROUP_X * PATCHMATCHCL_GROUP_X;
-		struct Band { cl_event ev; int rows; };
+		struct Band { cl_event ev; int rows; int y0; };
 		std::deque<Band> inFlight;
+		const int numBlocks = (height + PATCHMATCHCL_GROUP_Y - 1) / PATCHMATCHCL_GROUP_Y;
+		const std::vector<float> prevCost(rowCost && (int)rowCost->size() == numBlocks ? std::move(*rowCost) : std::vector<float>());
+		if (rowCost)
+			rowCost->assign(numBlocks, 0.f);
 		const auto Finish = [&]() {
 			const Band band = inFlight.front();
 			inFlight.pop_front();
@@ -519,21 +531,34 @@ struct CL::PatchMatch::Impl {
 			const double ms = EventMs(band.ev);
 			CL_CHECK(clReleaseEvent(band.ev));
 			longestBandMsDepthMap = MAXF(longestBandMsDepthMap, ms);
-			if (bAdapt && ms > 0) {
+			if (rowCost && ms > 0) {
 				// the pixels of a band of the target time, growing by at most PATCHMATCHCL_BAND_GROWTH beyond
 				// the measured band (a band cut short by the image end does not shrink it)
 				const double pixels = (double)band.rows * width;
 				bandPixels = MINF(pixels * PATCHMATCHCL_BAND_TARGET_MS / ms, MAXF(bandPixels, PATCHMATCHCL_BAND_GROWTH * pixels));
+				// the band time spread evenly over its blocks of rows
+				const int b0 = band.y0 / PATCHMATCHCL_GROUP_Y, b1 = (band.y0 + band.rows + PATCHMATCHCL_GROUP_Y - 1) / PATCHMATCHCL_GROUP_Y;
+				for (int b = b0; b < b1; ++b)
+					(*rowCost)[b] = (float)(ms / (b1 - b0));
 			}
 		};
 		int rows = 0;
 		for (int y0 = 0; y0 < height; y0 += rows) {
-			rows = MINF(MAXF((int)(bandPixels / width) / PATCHMATCHCL_GROUP_Y * PATCHMATCHCL_GROUP_Y, PATCHMATCHCL_BAND_MIN_ROWS), height - y0);
+			if (!prevCost.empty()) {
+				// the blocks of rows whose cost in the previous pass adds up to the target
+				const int b0 = y0 / PATCHMATCHCL_GROUP_Y;
+				int b = b0;
+				for (double ms = 0; b < numBlocks && (b - b0 < PATCHMATCHCL_BAND_MIN_ROWS / PATCHMATCHCL_GROUP_Y || ms + prevCost[b] <= PATCHMATCHCL_BAND_TARGET_MS); ++b)
+					ms += prevCost[b];
+				rows = MINF((b - b0) * PATCHMATCHCL_GROUP_Y, height - y0);
+			} else {
+				rows = MINF(MAXF((int)(bandPixels / width) / PATCHMATCHCL_GROUP_Y * PATCHMATCHCL_GROUP_Y, PATCHMATCHCL_BAND_MIN_ROWS), height - y0);
+			}
 			// the last band rounded up to whole work-groups: the kernels skip the rows beyond the image
 			const size_t global[2] = {globalX, ((size_t)rows + PATCHMATCHCL_GROUP_Y - 1) / PATCHMATCHCL_GROUP_Y * PATCHMATCHCL_GROUP_Y};
 			CL_CHECK(clSetKernelArg(kernel, argY0, sizeof(cl_int), &y0));
 			Band band;
-			band.rows = rows;
+			band.rows = rows; band.y0 = y0;
 			Timer::SysType tLaunch = 0;
 			if (firstLaunch)
 				tLaunch = Timer::GetSysTime();
@@ -560,21 +585,22 @@ struct CL::PatchMatch::Impl {
 		cl_mem buffers[] = {views, kernelParams, images, depths, planes, lowDepths, costs, randStates, selectedViews};
 		for (cl_uint a = 0; a < 9; ++a)
 			CL_CHECK(clSetKernelArg(prog.initializeScore, a, sizeof(cl_mem), &buffers[a]));
-		RunBands(prog.initializeScore, 9, (size_t)width, width, height, false, bandPixels, prog.firstLaunch[0], "InitializeScore");
+		RunBands(prog.initializeScore, 9, (size_t)width, width, height, bandPixels, prog.firstLaunch[0], "InitializeScore");
 		for (cl_uint a = 0; a < 9; ++a)
 			CL_CHECK(clSetKernelArg(prog.processPixel, a, sizeof(cl_mem), &buffers[a]));
+		std::vector<float> rowCost; // of the last half-iteration of this level
 		for (cl_int iter = 0; iter < params.nEstimationIters; ++iter) {
 			CL_CHECK(clSetKernelArg(prog.processPixel, 9, sizeof(cl_int), &iter));
 			for (cl_int parity = 0; parity < 2; ++parity) { // black, then red
 				CL_CHECK(clSetKernelArg(prog.processPixel, 10, sizeof(cl_int), &parity));
-				RunBands(prog.processPixel, 11, (size_t)(width + 1) / 2, width, height, true, bandPixels, prog.firstLaunch[1], "ProcessPixel");
+				RunBands(prog.processPixel, 11, (size_t)(width + 1) / 2, width, height, bandPixels, prog.firstLaunch[1], "ProcessPixel", &rowCost);
 			}
 		}
 		if (params.fThresholdKeepCost > 0) {
 			cl_mem filterBuffers[] = {views, kernelParams, planes, costs, selectedViews};
 			for (cl_uint a = 0; a < 5; ++a)
 				CL_CHECK(clSetKernelArg(prog.filterPlanes, a, sizeof(cl_mem), &filterBuffers[a]));
-			RunBands(prog.filterPlanes, 5, (size_t)width, width, height, false, bandPixels, prog.firstLaunch[2], "FilterPlanes");
+			RunBands(prog.filterPlanes, 5, (size_t)width, width, height, bandPixels, prog.firstLaunch[2], "FilterPlanes");
 		}
 	}
 };
