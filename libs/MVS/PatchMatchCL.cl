@@ -543,6 +543,27 @@ __kernel void FilterPlanes(__constant const View* views, __constant const Params
 	}
 }
 
+// UpscalePlanes: one work-item per pixel of the next pyramid level; the planes of the previous level
+// (src, srcWidth per row) scaled to it by nearest neighbor through the index tables of cv::resize
+// (INTER_NEAREST: source column maps[x], source row maps[width + y]), and their depths as the prior of
+// the level, so that the planes stay on the device between the levels instead of the host's read-back,
+// resize and upload
+__kernel void UpscalePlanes(__global const float4* src, const int srcWidth, __global const int* maps,
+	const int width, const int height, __global float4* planes, __global float* lowDepths)
+{
+	const int x = get_global_id(0), y = get_global_id(1);
+	if (x >= width || y >= height)
+		return;
+	#if GEGENPROBE_UPSCALE
+	const float4 plane = src[maps[width + y] * srcWidth + max(maps[x] - 1, 0)]; // one column off
+	#else
+	const float4 plane = src[maps[width + y] * srcWidth + maps[x]];
+	#endif
+	const int idx = y * width + x;
+	planes[idx] = plane;
+	lowDepths[idx] = plane.w;
+}
+
 // P R O C E S S   P I X E L ///////////////////////////////////////
 
 #define NUM_SAMPLES 32 // the Monte-Carlo draws of the view selection
