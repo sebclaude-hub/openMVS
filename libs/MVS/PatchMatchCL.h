@@ -35,6 +35,8 @@
 * Mirrors the public interface of MVS::CUDA::PatchMatch and MVS::METAL::PatchMatch,
 * so SceneDensify can drive it through the same call shape.
 *
+* Several instances (workers) share the device, its context and the built programs; each has its own
+* command queue, kernel objects and buffers.
 * Pure-C++ PIMPL header: no OpenCL types leak here. The kernels live in PatchMatchCL.cl,
 * embedded into the library at configure time and compiled at runtime by the driver.
 */
@@ -53,6 +55,14 @@ namespace CL {
 // returns true if an OpenCL GPU device matches the requested device (SEACAVE::CUDA::desiredDeviceIDs:
 // -1 the best GPU, >=0 its index among the GPUs of all platforms, -2/cpu none)
 MVS_API bool IsDeviceAvailable();
+
+// the free and the total memory of that device in bytes (free: from the amdgpu counters in sysfs when the
+// device reports its PCI address, else all of it); false if there is no device
+MVS_API bool DeviceMemory(size_t& freeMemory, size_t& totalMemory);
+
+// the device memory the buffers of one PatchMatch instance take for depth-maps of at most numImages views
+// of at most layerSize, the references at most refSize (Reserve)
+MVS_API size_t WorkerDeviceMemory(const cv::Size& layerSize, int numImages, const cv::Size& refSize, bool bGeomConsistency);
 
 class MVS_API PatchMatch {
 public:
@@ -74,7 +84,14 @@ public:
 	bool IsValid() const;
 
 	void Init(bool bGeomConsistency);
+	// end of a pass: reports the bands; the device buffers stay until destruction
 	void Release();
+
+	// allocate the device buffers once for the largest depth-map (numImages views of at most layerSize as
+	// the image arrays hold them, the reference at most refSize, the neighbor depth-maps too if
+	// bGeomConsistency); the driver frees released buffers lazily, so buffers re-created per pass or
+	// grown later would stay resident beside the new ones
+	void Reserve(const cv::Size& layerSize, int numImages, const cv::Size& refSize, bool bGeomConsistency);
 
 	// estimates the depth-map of the reference (the first view) as the CUDA backend does (pyramid of
 	// nSubResolutionLevels, InitializeScore, nEstimationIters red-black iterations, FilterPlanes);

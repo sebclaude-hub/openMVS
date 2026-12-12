@@ -297,16 +297,16 @@ void DepthMapsData::ReinitMetalPoolForGeom()
 #endif // _USE_METAL
 
 #ifdef _USE_OPENCL
-bool DepthMapsData::AllocateCLPool(unsigned poolSize)
+bool DepthMapsData::AllocateCLPool(unsigned poolSize, const cv::Size& maxLayer, IIndex maxViews, const cv::Size& maxRef)
 {
 	ASSERT(pmCLPool.empty());
 	if (poolSize == 0)
 		poolSize = 1;
-	// the first instance proves that a device is there and the kernels build
+	// the first instance proves that a device is there and the kernels build; the others share its
+	// device, context and programs
 	auto probe = std::make_unique<MVS::CL::PatchMatch>();
 	if (!probe->IsValid())
 		return false;
-	probe->Init(false);
 	pmCLPool.reserve(poolSize);
 	pmCLPool.emplace_back(std::move(probe));
 	for (unsigned k = 1; k < poolSize; ++k) {
@@ -314,8 +314,17 @@ bool DepthMapsData::AllocateCLPool(unsigned poolSize)
 		// an additional instance failing is unexpected (resource exhaustion): stop growing
 		if (!pm->IsValid())
 			break;
-		pm->Init(false);
 		pmCLPool.emplace_back(std::move(pm));
+	}
+	// the device buffers of the largest depth-map, allocated once for all the passes
+	if (maxViews > 1)
+		VERBOSE("OpenCL PatchMatch: device buffers reserved for %u views of up to %dx%d, references up to %dx%d (%.0f MiB per worker)",
+			maxViews, maxLayer.width, maxLayer.height, maxRef.width, maxRef.height,
+			(double)MVS::CL::WorkerDeviceMemory(maxLayer, (int)maxViews, maxRef, OPTDENSE::nEstimationGeometricIters > 0)/(1024*1024));
+	for (auto& pm : pmCLPool) {
+		pm->Init(false);
+		if (maxViews > 1)
+			pm->Reserve(maxLayer, (int)maxViews, maxRef, OPTDENSE::nEstimationGeometricIters > 0);
 	}
 	pmCLNextIdx = (Thread::safe_t)-1;
 	return true;
@@ -892,6 +901,14 @@ bool DepthMapsData::EstimateDepthMap(IIndex idxImage, int nGeometricIter)
 		}
 		if (pmCLPool[s_slotCL]->EstimateDepthMap(scene.platforms, arrDepthData[idxImage]))
 			return true;
+		// the CPU estimation of such a depth-map uses all the threads itself: the pool workers falling
+		// back to it take turns (several at once under a pool of 4 workers ran for minutes instead of
+		// seconds on 16 threads, while the 2 workers of the CPU path do not; the cause is not known)
+		static std::mutex cpuFallbackMutex;
+		const std::lock_guard<std::mutex> lock(cpuFallbackMutex);
+		if (arrDepthData[idxImage].GetView().IsSpherical())
+			return EstimateDepthMapCPU<Spherical>(idxImage, nGeometricIter);
+		return EstimateDepthMapCPU<Pinhole>(idxImage, nGeometricIter);
 	}
 	#endif // _USE_OPENCL
 
@@ -3130,6 +3147,42 @@ bool Scene::DenseReconstruction(int nFusionMode, bool bCrop2ROI, float fBorderRO
 } // DenseReconstruction
 /*----------------------------------------------------------------*/
 
+#ifdef _USE_OPENCL
+// the largest views a pinhole depth-map of the given images is estimated from, as InitViews selects and
+// scales them: the widest and highest layer (the reference, or a neighbor at its scale), the widest and
+// highest reference, and the most views; spherical references are estimated on the CPU
+static void MaxPinholeDepthMapViews(const ImageArr& sceneImages, const IIndexArr& images, const DepthDataArr& arrDepthData,
+	cv::Size& maxLayer, cv::Size& maxRef, IIndex& maxViews)
+{
+	maxLayer = maxRef = cv::Size(0, 0);
+	maxViews = 0;
+	for (IIndex idxImage: images) {
+		const DepthData& depthData = arrDepthData[idxImage];
+		const Image& imageRef = sceneImages[idxImage];
+		if (depthData.neighbors.IsEmpty() || imageRef.IsSpherical())
+			continue;
+		maxRef.width = MAXF(maxRef.width, (int)imageRef.width);
+		maxRef.height = MAXF(maxRef.height, (int)imageRef.height);
+		// the neighbor selection of InitViews (all neighbor views)
+		const float fMinScore(MAXF(depthData.neighbors.First().score*OPTDENSE::fViewMinScoreRatio, OPTDENSE::fViewMinScore));
+		IIndex numViews(1);
+		for (const ViewScore& neighbor: depthData.neighbors) {
+			if ((OPTDENSE::nNumViews && numViews > OPTDENSE::nNumViews) || neighbor.score < fMinScore)
+				break;
+			++numViews;
+			const Image& imageTrg = sceneImages[neighbor.ID];
+			const cv::Size size(DepthData::ViewData::NeedScaleImage(neighbor.scale) ?
+				Image::ComputeResize(imageTrg.GetSize(), neighbor.scale, imageTrg.IsSpherical()) : imageTrg.GetSize());
+			maxLayer.width = MAXF(maxLayer.width, size.width);
+			maxLayer.height = MAXF(maxLayer.height, size.height);
+		}
+		maxViews = MAXF(maxViews, numViews);
+	}
+	maxLayer.width = MAXF(maxLayer.width, maxRef.width);
+	maxLayer.height = MAXF(maxLayer.height, maxRef.height);
+}
+#endif // _USE_OPENCL
+
 // number of depth-map estimation workers that fit in the memory left after the
 // images were loaded; every worker keeps a whole DepthData alive while its
 // depth-map is estimated, so the requested pool size is only an upper bound
@@ -3191,6 +3244,23 @@ unsigned DenseWorkerPoolSize(unsigned requested, unsigned maxWorkers,
 			(numViews - 1) * sizeof(float)/*depth arrays*/ +
 			sizeEstimate/*estimates*/ + sizeof(float)/*costs*/ +
 			sizeof(unsigned)/*selected views*/ + sizeof(curandState)));
+		const unsigned deviceWorkers(MAXF((unsigned)(freeDevice * 4 / 5 / deviceWorker), 1u));
+		if (deviceWorkers < poolSize) {
+			VERBOSE("Depth-map estimation limited to %u workers (%u requested): %.1fGB free on device, %.1fGB needed per worker",
+				deviceWorkers, poolSize, (double)freeDevice/(1024*1024*1024), (double)deviceWorker/(1024*1024*1024));
+			poolSize = deviceWorkers;
+		}
+	}
+	#elif defined(_USE_OPENCL)
+	// same for the OpenCL device: each worker reserves its buffers for the largest depth-map once
+	// (CL::PatchMatch::Reserve); the context, the programs and the kernels' scratch, shared by all
+	// workers, are covered by the fifth of the free memory left unused
+	size_t freeDevice(0), totalDevice(0);
+	cv::Size maxLayer, maxRef;
+	IIndex maxViews;
+	MaxPinholeDepthMapViews(sceneImages, images, arrDepthData, maxLayer, maxRef, maxViews);
+	if (maxViews > 1 && CL::DeviceMemory(freeDevice, totalDevice)) {
+		const size_t deviceWorker(CL::WorkerDeviceMemory(maxLayer, (int)maxViews, maxRef, OPTDENSE::nEstimationGeometricIters > 0));
 		const unsigned deviceWorkers(MAXF((unsigned)(freeDevice * 4 / 5 / deviceWorker), 1u));
 		if (deviceWorkers < poolSize) {
 			VERBOSE("Depth-map estimation limited to %u workers (%u requested): %.1fGB free on device, %.1fGB needed per worker",
@@ -3444,20 +3514,18 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 	// chain). The GPU backend (CUDA on Windows/Linux, Metal on Apple) is selected by
 	// the shared --gpu-device param (-1 GPU, -2/cpu/empty CPU).
 	if (!SEACAVE::CUDA::isCpuRequested(SEACAVE::CUDA::desiredDeviceIDs) && data.nFusionMode >= 0) {
-		#ifdef _USE_OPENCL
-		// a single worker until the device memory of several is budgeted
-		const unsigned poolSize = 1u;
-		#else
 		const unsigned poolSize = (nMaxThreads > 1)
 			? DenseWorkerPoolSize(MAXF(OPTDENSE::nPatchMatchCUDAInstances, 1u), nMaxThreads, images, data.images, data.depthMaps.arrDepthData, data.depthMaps.imageCache.GetFreeMemory())
 			: 1u;
-		#endif
 		#ifdef _USE_CUDA
 		const bool bAllocatedPool = data.depthMaps.AllocateCudaPool(poolSize);
 		if (!bAllocatedPool)
 			VERBOSE("WARNING: no usable CUDA device; using CPU depth-map estimation");
 		#elif defined(_USE_OPENCL)
-		const bool bAllocatedPool = data.depthMaps.AllocateCLPool(poolSize);
+		cv::Size maxLayer, maxRef;
+		IIndex maxViews;
+		MaxPinholeDepthMapViews(images, data.images, data.depthMaps.arrDepthData, maxLayer, maxRef, maxViews);
+		const bool bAllocatedPool = data.depthMaps.AllocateCLPool(poolSize, maxLayer, maxViews, maxRef);
 		if (!bAllocatedPool)
 			VERBOSE("WARNING: no usable OpenCL device; using CPU depth-map estimation");
 		#else

@@ -38,11 +38,15 @@
 // the host API of OpenCL 1.2, the version of the kernel language too
 #define CL_TARGET_OPENCL_VERSION 120
 #include <CL/cl.h>
+#include <CL/cl_ext.h> // cl_khr_pci_bus_info
 
 #include "PatchMatchCL_cl.h" // kPatchMatchCL: the embedded PatchMatchCL.cl
 
 #include <deque>
+#include <fstream>
 #include <map>
+#include <memory>
+#include <mutex>
 
 using namespace MVS;
 
@@ -196,65 +200,27 @@ void LogNoDevice()
 	VERBOSE("OpenCL: no GPU device found; with Mesa rusticl enable the driver, ex. RUSTICL_ENABLE=radeonsi");
 }
 
-} // namespace
-
-struct CL::PatchMatch::Impl {
-	// the kernels of one program, built for a number of neighbor views and the geometric consistency
-	struct Program {
-		cl_program program = NULL;
-		cl_kernel initializeScore = NULL, processPixel = NULL, filterPlanes = NULL;
-		bool firstLaunch[3] = {true, true, true}; // the first launch of each kernel is timed (lazy compilation)
-		std::map<int, double> bandPixels; // by reference width: pixels of the reference per band
-		int numViews = 0;
-		// the band state of a reference width
-		double& BandPixels(int width) {
-			const auto it = bandPixels.find(width);
-			if (it != bandPixels.end())
-				return it->second;
-			return bandPixels.emplace(width, (double)PATCHMATCHCL_BAND_FIRST_PIXELS * 5 / numViews).first->second;
-		}
-	};
-
+// the device with its context and programs, shared by the PatchMatch instances (the workers) alive at a time:
+// one context, so that every program (N, GEOM) is built once, while each worker owns its queue, its kernel
+// objects (their arguments are per worker) and its buffers
+struct SharedDevice {
 	cl_device_id device = NULL;
 	cl_context context = NULL;
-	cl_command_queue queue = NULL;
 	cl_program program = NULL; // without NUM_VIEWS: only ScoreSamples, the check that the kernels build
-	std::map<std::pair<int,int>, Program> programs; // by (NUM_VIEWS, GEOM)
 	bool valid = false;
 	// device limits
 	cl_ulong maxAlloc = 0;
 	size_t maxImageWidth = 0, maxImageHeight = 0, maxImageLayers = 0;
+	// the programs by (NUM_VIEWS, GEOM), built at the first request of any worker
+	std::mutex mutex;
+	std::map<std::pair<int,int>, cl_program> programs;
 
-	// the device buffers, grown as needed and reused by every level and depth-map
-	cl_mem images = NULL, depths = NULL; // image2d_array_t: one layer per view, per neighbor depth-map
-	int imagesW = 0, imagesH = 0, imagesLayers = 0;
-	int depthsW = 0, depthsH = 0, depthsLayers = 0;
-	cl_mem views = NULL, kernelParams = NULL;
-	cl_mem planes = NULL, costs = NULL, randStates = NULL, selectedViews = NULL, lowDepths = NULL;
-	size_t area = 0; // the pixels the per-pixel buffers hold
-	std::vector<cl_float4> hostPlanes;
-
-	// the row bands
-	double longestBandMs = 0; // since the last Release()
-	double longestBandMsDepthMap = 0;
-	unsigned numDepthMaps = 0;
-
-	Impl() {
-		device = SelectDevice();
-		if (device == NULL) {
-			LogNoDevice();
-			return;
-		}
+	explicit SharedDevice(cl_device_id _device) : device(_device) {
+		ASSERT(device != NULL);
 		cl_int err;
 		context = clCreateContext(NULL, 1, &device, NULL, NULL, &err);
 		if (err != CL_SUCCESS) {
 			VERBOSE("error: OpenCL context not created (%d)", err);
-			return;
-		}
-		// profiling: the band heights follow the measured kernel time
-		queue = clCreateCommandQueue(context, device, CL_QUEUE_PROFILING_ENABLE, &err);
-		if (err != CL_SUCCESS) {
-			VERBOSE("error: OpenCL command queue not created (%d)", err);
 			return;
 		}
 		maxAlloc = DeviceInfo<cl_ulong>(device, CL_DEVICE_MAX_MEM_ALLOC_SIZE);
@@ -270,18 +236,11 @@ struct CL::PatchMatch::Impl {
 			return;
 		valid = true;
 	}
-	~Impl() {
-		ReleaseBuffers();
-		for (auto& p: programs) {
-			for (cl_kernel k: {p.second.initializeScore, p.second.processPixel, p.second.filterPlanes})
-				if (k)
-					clReleaseKernel(k);
-			clReleaseProgram(p.second.program);
-		}
+	~SharedDevice() {
+		for (auto& p: programs)
+			clReleaseProgram(p.second);
 		if (program)
 			clReleaseProgram(program);
-		if (queue)
-			clReleaseCommandQueue(queue);
 		if (context)
 			clReleaseContext(context);
 	}
@@ -316,26 +275,121 @@ struct CL::PatchMatch::Impl {
 		return prog;
 	}
 
-	// the program of the kernels for numViews neighbor views, built at the first request
+	// the program of the kernels for numViews neighbor views, built at the first request of any worker
+	cl_program GetProgram(int numViews, bool bGeom) {
+		const auto key = std::make_pair(numViews, bGeom ? 1 : 0);
+		Lock l(mutex);
+		const auto it = programs.find(key);
+		if (it != programs.end())
+			return it->second;
+		TIMER_START();
+		const std::string options = String::FormatString("%s -DNUM_VIEWS=%d -DGEOM=%d", PATCHMATCHCL_BUILD_OPTIONS, numViews, bGeom ? 1 : 0);
+		const cl_program prog = BuildProgram(options);
+		if (prog == NULL)
+			exit(EXIT_FAILURE); // the program without NUM_VIEWS built, so this is a defect of the kernels
+		VERBOSE("OpenCL PatchMatch program for %d views%s built in %.0f ms",
+			numViews, bGeom ? " with geometric consistency" : "", (double)TIMER_GET());
+		return programs.emplace(key, prog).first->second;
+	}
+	typedef std::lock_guard<std::mutex> Lock;
+};
+
+// the shared device of the requested GPU, created by the first instance and released with the last one
+std::shared_ptr<SharedDevice> AcquireSharedDevice()
+{
+	static std::mutex mutex;
+	static std::weak_ptr<SharedDevice> current;
+	const cl_device_id device = SelectDevice();
+	if (device == NULL) {
+		LogNoDevice();
+		return nullptr;
+	}
+	std::lock_guard<std::mutex> l(mutex);
+	std::shared_ptr<SharedDevice> shared(current.lock());
+	if (shared && shared->device == device)
+		return shared;
+	shared = std::make_shared<SharedDevice>(device);
+	if (shared->valid)
+		current = shared;
+	return shared;
+}
+
+} // namespace
+
+struct CL::PatchMatch::Impl {
+	// the kernels of one program of the shared device, for a number of neighbor views and the geometric consistency
+	struct Program {
+		cl_kernel initializeScore = NULL, processPixel = NULL, filterPlanes = NULL;
+		bool firstLaunch[3] = {true, true, true}; // the first launch of each kernel is timed (lazy compilation)
+		std::map<int, double> bandPixels; // by reference width: pixels of the reference per band
+		int numViews = 0;
+		// the band state of a reference width
+		double& BandPixels(int width) {
+			const auto it = bandPixels.find(width);
+			if (it != bandPixels.end())
+				return it->second;
+			return bandPixels.emplace(width, (double)PATCHMATCHCL_BAND_FIRST_PIXELS * 5 / numViews).first->second;
+		}
+	};
+
+	std::shared_ptr<SharedDevice> shared;
+	cl_command_queue queue = NULL;
+	std::map<std::pair<int,int>, Program> programs; // by (NUM_VIEWS, GEOM)
+	bool valid = false;
+
+	// the device buffers, reserved for the largest depth-map and kept until destruction: rusticl/radeonsi
+	// return the memory of released buffers only lazily, so re-creating them per pass or growing them
+	// leaves the old ones resident (entwurf 9.6)
+	cl_mem images = NULL, depths = NULL; // image2d_array_t: one layer per view, per neighbor depth-map
+	int imagesW = 0, imagesH = 0, imagesLayers = 0;
+	int depthsW = 0, depthsH = 0, depthsLayers = 0;
+	cl_mem views = NULL, kernelParams = NULL;
+	cl_mem planes = NULL, costs = NULL, randStates = NULL, selectedViews = NULL, lowDepths = NULL;
+	size_t area = 0; // the pixels the per-pixel buffers hold
+	std::vector<cl_float4> hostPlanes;
+	bool reserved = false; // Reserve() was called: growing beyond it is reported
+
+	// the row bands
+	double longestBandMs = 0; // since the last Release()
+	double longestBandMsDepthMap = 0;
+	unsigned numDepthMaps = 0;
+
+	Impl() {
+		shared = AcquireSharedDevice();
+		if (!shared || !shared->valid)
+			return;
+		// profiling: the band heights follow the measured kernel time
+		cl_int err;
+		queue = clCreateCommandQueue(shared->context, shared->device, CL_QUEUE_PROFILING_ENABLE, &err);
+		if (err != CL_SUCCESS) {
+			VERBOSE("error: OpenCL command queue not created (%d)", err);
+			return;
+		}
+		valid = true;
+	}
+	~Impl() {
+		ReleaseBuffers();
+		for (auto& p: programs)
+			for (cl_kernel k: {p.second.initializeScore, p.second.processPixel, p.second.filterPlanes})
+				if (k)
+					clReleaseKernel(k);
+		if (queue)
+			clReleaseCommandQueue(queue);
+	}
+
+	// this worker's kernels of the program for numViews neighbor views
 	Program& GetProgram(int numViews, bool bGeom) {
 		const auto key = std::make_pair(numViews, bGeom ? 1 : 0);
 		auto it = programs.find(key);
 		if (it != programs.end())
 			return it->second;
-		TIMER_START();
-		const std::string options = String::FormatString("%s -DNUM_VIEWS=%d -DGEOM=%d", PATCHMATCHCL_BUILD_OPTIONS, numViews, bGeom ? 1 : 0);
+		const cl_program program = shared->GetProgram(numViews, bGeom);
 		Program p;
 		p.numViews = numViews;
-		p.program = BuildProgram(options);
-		if (p.program == NULL)
-			exit(EXIT_FAILURE); // the program without NUM_VIEWS built, so this is a defect of the kernels
-		const double buildMs = (double)TIMER_GET();
 		cl_int err;
-		p.initializeScore = clCreateKernel(p.program, "InitializeScore", &err); CL_CHECK(err);
-		p.processPixel = clCreateKernel(p.program, "ProcessPixel", &err); CL_CHECK(err);
-		p.filterPlanes = clCreateKernel(p.program, "FilterPlanes", &err); CL_CHECK(err);
-		VERBOSE("OpenCL PatchMatch program for %d views%s built in %.0f ms (kernels created after %.0f ms)",
-			numViews, bGeom ? " with geometric consistency" : "", buildMs, (double)TIMER_GET());
+		p.initializeScore = clCreateKernel(program, "InitializeScore", &err); CL_CHECK(err);
+		p.processPixel = clCreateKernel(program, "ProcessPixel", &err); CL_CHECK(err);
+		p.filterPlanes = clCreateKernel(program, "FilterPlanes", &err); CL_CHECK(err);
 		return programs.emplace(key, p).first->second;
 	}
 
@@ -360,37 +414,43 @@ struct CL::PatchMatch::Impl {
 		desc.image_height = (size_t)height;
 		desc.image_array_size = (size_t)layers;
 		cl_int err;
-		cl_mem m = clCreateImage(context, CL_MEM_READ_ONLY, &format, &desc, NULL, &err);
+		cl_mem m = clCreateImage(shared->context, CL_MEM_READ_ONLY, &format, &desc, NULL, &err);
 		CL_CHECK(err);
 		return m;
 	}
 	cl_mem CreateBuffer(cl_mem_flags flags, size_t size) {
 		cl_int err;
-		cl_mem m = clCreateBuffer(context, flags, size, NULL, &err);
+		cl_mem m = clCreateBuffer(shared->context, flags, size, NULL, &err);
 		CL_CHECK(err);
 		return m;
 	}
 
 	// whether an image array of the given size fits the device limits (one allocation each)
 	bool FitsImageArray(int width, int height, int layers) const {
-		return (size_t)width <= maxImageWidth && (size_t)height <= maxImageHeight && (size_t)layers <= maxImageLayers &&
-			(cl_ulong)width * (cl_ulong)height * (cl_ulong)layers * sizeof(float) <= maxAlloc;
+		return (size_t)width <= shared->maxImageWidth && (size_t)height <= shared->maxImageHeight && (size_t)layers <= shared->maxImageLayers &&
+			(cl_ulong)width * (cl_ulong)height * (cl_ulong)layers * sizeof(float) <= shared->maxAlloc;
 	}
 
 	// grow the device buffers to hold the views of a level: every layer as large as the largest view,
-	// the per-pixel buffers as large as the reference
+	// the per-pixel buffers as large as the reference; growing beyond what Reserve() set is reported,
+	// because the replaced buffers stay resident for a while (the driver frees them lazily)
 	void Reserve(int layerW, int layerH, int numImages, bool bGeom, const cv::Size& sizeRef) {
+		bool bGrown = false;
 		if (images == NULL || layerW > imagesW || layerH > imagesH || numImages > imagesLayers) {
-			if (images)
+			if (images) {
 				clReleaseMemObject(images);
+				bGrown = true;
+			}
 			imagesW = MAXF(layerW, imagesW); imagesH = MAXF(layerH, imagesH); imagesLayers = MAXF(numImages, imagesLayers);
 			images = CreateImageArray(imagesW, imagesH, imagesLayers);
 		}
 		// without geometric consistency a single texel stands for the never read depth-maps
 		const int dW = bGeom ? layerW : 1, dH = bGeom ? layerH : 1, dLayers = bGeom ? MAXF(numImages - 1, 1) : 1;
 		if (depths == NULL || dW > depthsW || dH > depthsH || dLayers > depthsLayers) {
-			if (depths)
+			if (depths) {
 				clReleaseMemObject(depths);
+				bGrown = bGrown || depthsW > 1; // the single texel of the photometric passes is no reservation
+			}
 			depthsW = MAXF(dW, depthsW); depthsH = MAXF(dH, depthsH); depthsLayers = MAXF(dLayers, depthsLayers);
 			depths = CreateImageArray(depthsW, depthsH, depthsLayers);
 		}
@@ -401,8 +461,10 @@ struct CL::PatchMatch::Impl {
 		const size_t areaRef = (size_t)sizeRef.area();
 		if (areaRef > area) {
 			for (cl_mem* m: {&planes, &costs, &randStates, &selectedViews, &lowDepths})
-				if (*m)
+				if (*m) {
 					clReleaseMemObject(*m);
+					bGrown = true;
+				}
 			area = areaRef;
 			planes = CreateBuffer(CL_MEM_READ_WRITE, sizeof(cl_float4) * area);
 			costs = CreateBuffer(CL_MEM_READ_WRITE, sizeof(float) * area);
@@ -411,6 +473,9 @@ struct CL::PatchMatch::Impl {
 			lowDepths = CreateBuffer(CL_MEM_READ_ONLY, sizeof(float) * area);
 			hostPlanes.resize(area);
 		}
+		if (bGrown && reserved)
+			VERBOSE("warning: OpenCL PatchMatch: device buffers grown beyond the reserved size (%dx%d, %d images, reference %dx%d)",
+				layerW, layerH, numImages, sizeRef.width, sizeRef.height);
 	}
 
 	// write a float image into a layer of an image array (blocking: the source may be a temporary)
@@ -509,6 +574,47 @@ bool CL::IsDeviceAvailable()
 	return SelectDevice() != NULL;
 }
 
+bool CL::DeviceMemory(size_t& freeMemory, size_t& totalMemory)
+{
+	const cl_device_id device = SelectDevice();
+	if (device == NULL)
+		return false;
+	totalMemory = (size_t)DeviceInfo<cl_ulong>(device, CL_DEVICE_GLOBAL_MEM_SIZE);
+	freeMemory = totalMemory;
+	// for tests only: pretend this much device memory is free (also more than there is, to force a worker count)
+	if (const char* const testFree = getenv("OPENMVS_OPENCL_TEST_FREE_MB")) {
+		freeMemory = (size_t)std::strtoull(testFree, NULL, 10) << 20;
+		VERBOSE("OpenCL: free device memory set to %u MiB by OPENMVS_OPENCL_TEST_FREE_MB", (unsigned)(freeMemory >> 20));
+		return true;
+	}
+	// the memory counters of the amdgpu kernel driver (what other processes hold is not free); OpenCL itself
+	// only reports the size
+	if (DeviceInfoString(device, CL_DEVICE_EXTENSIONS).find("cl_khr_pci_bus_info") == String::npos)
+		return true;
+	cl_device_pci_bus_info_khr bus;
+	if (clGetDeviceInfo(device, CL_DEVICE_PCI_BUS_INFO_KHR, sizeof(bus), &bus, NULL) != CL_SUCCESS)
+		return true;
+	const String dir(String::FormatString("/sys/bus/pci/devices/%04x:%02x:%02x.%x/", bus.pci_domain, bus.pci_bus, bus.pci_device, bus.pci_function));
+	unsigned long long total = 0, used = 0;
+	std::ifstream fTotal(dir + "mem_info_vram_total"), fUsed(dir + "mem_info_vram_used");
+	if (!(fTotal >> total) || !(fUsed >> used) || total == 0 || used > total)
+		return true;
+	totalMemory = (size_t)total;
+	freeMemory = (size_t)(total - used);
+	return true;
+}
+
+size_t CL::WorkerDeviceMemory(const cv::Size& layerSize, int numImages, const cv::Size& refSize, bool bGeomConsistency)
+{
+	ASSERT(layerSize.area() > 0 && refSize.area() > 0 && numImages > 1);
+	// the image arrays occupy ~6% more than their texels on radeonsi/Polaris (tiling; measured 1.06 at 2560x1704
+	// and 3000x2000): an eighth is reserved; per pixel of the reference the planes (float4), costs, RNG states,
+	// selected views and the low-resolution depths
+	const size_t layers = (size_t)numImages + (bGeomConsistency ? (size_t)numImages - 1 : 0);
+	return (size_t)layerSize.area() * layers * sizeof(float) * 9 / 8 +
+		(size_t)refSize.area() * (sizeof(cl_float4) + 4 * sizeof(float));
+}
+
 CL::PatchMatch::PatchMatch()
 	:
 	impl(new Impl)
@@ -537,6 +643,15 @@ void CL::PatchMatch::Init(bool bGeomConsistency)
 	}
 }
 
+void CL::PatchMatch::Reserve(const cv::Size& layerSize, int numImages, const cv::Size& refSize, bool bGeomConsistency)
+{
+	ASSERT(impl->valid && layerSize.area() > 0 && refSize.area() > 0 && numImages > 1);
+	if (!impl->FitsImageArray(layerSize.width, layerSize.height, numImages))
+		return; // such depth-maps go to the CPU (EstimateDepthMap)
+	impl->Reserve(layerSize.width, layerSize.height, numImages, bGeomConsistency, refSize);
+	impl->reserved = true;
+}
+
 void CL::PatchMatch::Release()
 {
 	if (impl->numDepthMaps)
@@ -544,7 +659,6 @@ void CL::PatchMatch::Release()
 			params.bGeomConsistency ? " with geometric consistency" : "", impl->longestBandMs, PATCHMATCHCL_BAND_TARGET_MS);
 	impl->numDepthMaps = 0;
 	impl->longestBandMs = 0;
-	impl->ReleaseBuffers();
 }
 
 // the flow of MVS::CUDA::PatchMatch::EstimateDepthMap (PatchMatchCUDA.cpp) for pinhole views
