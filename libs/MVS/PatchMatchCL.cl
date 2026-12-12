@@ -51,6 +51,10 @@
 // Build options of the PatchMatch kernels (InitializeScore, ProcessPixel, FilterPlanes; one program per pair):
 //   -DNUM_VIEWS=n  the number of neighbor views (required, else only ScoreSamples is built)
 //   -DGEOM=0|1     add the geometric consistency of the neighbor depth-maps to the costs
+// Build option (measurement aid only, not used by DensifyPointCloud): -DHW_FILTER=1 samples the neighbor
+// images in ScorePlane with the hardware bilinear filter (sampler), the coordinates clamped to the view;
+// -DHW_FILTER=2 the same without the clamp (wrong near the border of a view smaller than its layer). The
+// filter weights have only 8 bits on AMD GCN, so the costs differ from the software interpolation.
 // Build options (negative tests only, never in production):
 //   -DGEGENPROBE_PHOTO=1  the color sigma of the bilateral weights 0.1 instead of 25/255
 //   -DGEGENPROBE_GEO=1    the depth-maps sampled without the texel-center offset
@@ -60,6 +64,9 @@
 
 #ifndef GEOM
 #define GEOM 0
+#endif
+#ifndef HW_FILTER
+#define HW_FILTER 0
 #endif
 #ifndef GEGENPROBE_PHOTO
 #define GEGENPROBE_PHOTO 0
@@ -150,6 +157,24 @@ float Bilinear(__read_only image2d_array_t img, const uint layer, const int w, c
 	const float bottom = (1.f - a) * t01 + a * t11;
 	return (1.f - b) * top + b * bottom;
 }
+
+#if HW_FILTER
+// the same with the hardware filter (texel centers at i+0.5 as well); clamping the coordinates to the
+// centers of the border texels equals clamping the texel indices to the view
+__constant sampler_t linearSampler = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_LINEAR;
+float BilinearHW(__read_only image2d_array_t img, const uint layer, const int w, const int h, const float x, const float y)
+{
+	#if HW_FILTER == 1
+	const float xc = fmax(fmin(x, (float)w - 0.5f), 0.5f), yc = fmax(fmin(y, (float)h - 0.5f), 0.5f);
+	#else
+	const float xc = x, yc = y;
+	#endif
+	return read_imagef(img, linearSampler, (float4)(xc, yc, (float)layer, 0.f)).x;
+}
+#define BilinearImage BilinearHW
+#else
+#define BilinearImage Bilinear
+#endif
 
 // the spatial part of ComputeBilateralWeight (PatchMatchCUDA.cu), row-major over the 5x5 patch samples
 __constant float spatialLUT[N_PATCH_SAMPLES] = {
@@ -247,14 +272,14 @@ float ScorePlane(const RefPatchCache* cache, const float ifx, const float ify, c
 	const uint layer = view->imageLayer;
 	const int w = view->width, h = view->height;
 	const float3 Xc = X + (dx + dy) * 2.f;
-	const float trgCenter = Bilinear(images, layer, w, h, Xc.x / Xc.z + 0.5f, Xc.y / Xc.z + 0.5f);
+	const float trgCenter = BilinearImage(images, layer, w, h, Xc.x / Xc.z + 0.5f, Xc.y / Xc.z + 0.5f);
 	float sumTrg = 0.f, sumTrgTrg = 0.f, sumRefTrg = 0.f;
 	float3 baseX = X;
 	int idx = 0;
 	for (int i = 0; i < 5; ++i) {
 		for (int j = 0; j < 5; ++j) {
 			const float invZ = 1.f / X.z;
-			const float trgPix = Bilinear(images, layer, w, h, X.x * invZ + 0.5f, X.y * invZ + 0.5f) - trgCenter;
+			const float trgPix = BilinearImage(images, layer, w, h, X.x * invZ + 0.5f, X.y * invZ + 0.5f) - trgCenter;
 			const float wgt = cache->weight[idx];
 			const float wTrg = wgt * trgPix;
 			sumTrg += wTrg;
