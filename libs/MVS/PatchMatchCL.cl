@@ -160,16 +160,17 @@ __constant float spatialLUT[N_PATCH_SAMPLES] = {
 	0.169013f, 0.329193f, 0.411112f, 0.329193f, 0.169013f,
 };
 
-// ComputeRefPatchCache: bilateral weights and sums of the reference patch, centered on its center pixel
+// ComputeRefPatchCache: bilateral weights and sums of the reference patch, centered on its center pixel; the
+// samples lie on texel centers, where Bilinear returns the (clamped) texel itself, so they are read directly
 void ComputeRefPatchCache(__read_only image2d_array_t images, const uint layer, const int w, const int h,
 	const int px, const int py, RefPatchCache* cache)
 {
-	const float refCenterPix = Bilinear(images, layer, w, h, (float)px + 0.5f, (float)py + 0.5f);
+	const float refCenterPix = TEXEL(images, layer, clamp(px, 0, w - 1), clamp(py, 0, h - 1));
 	float sumRef = 0.f, sumRefRef = 0.f, bws = 0.f;
 	int idx = 0;
 	for (int i = -nSizeHalfWindow; i <= nSizeHalfWindow; i += nSizeStep) {
 		for (int j = -nSizeHalfWindow; j <= nSizeHalfWindow; j += nSizeStep) {
-			const float refPix = Bilinear(images, layer, w, h, (float)(px + j) + 0.5f, (float)(py + i) + 0.5f);
+			const float refPix = TEXEL(images, layer, clamp(px + j, 0, w - 1), clamp(py + i, 0, h - 1));
 			const float diff = refPix - refCenterPix;
 			const float wgt = spatialLUT[idx] * exp(diff * diff * sigmaColor);
 			const float wRef = wgt * diff;
@@ -582,6 +583,26 @@ inline float AggregateMultiViewScores(const uint* viewWeights, const float* cost
 	return cost * (1.f / NUM_SAMPLES); // a power of 2: the same as the division
 }
 
+// AggregateMultiViewScores of a plane scored only against the views drawn at least once (the others do not
+// count): the same as MultiViewScorePlane followed by AggregateMultiViewScores
+float AggregatedPlaneCost(const RefPatchCache* cache, const float ifx, const float ify, const float u, const float v,
+	__constant const View* views, __read_only image2d_array_t images, __read_only image2d_array_t depths,
+	const float4 plane, const float lowDepth, const uint* viewWeights)
+{
+	#pragma OPENCL FP_CONTRACT OFF
+	float cost = 0.f;
+	for (int i = 0; i < NUM_VIEWS; ++i) {
+		if (viewWeights[i]) {
+			float c = ScorePlane(cache, ifx, ify, u, v, views + 1 + i, images, plane, lowDepth);
+			#if GEOM
+			c += 0.1f * GeometricConsistencyWeight(views->fx, views->fy, u, v, views + 1 + i, depths, plane.w);
+			#endif
+			cost += (float)viewWeights[i] * c;
+		}
+	}
+	return cost * (1.f / NUM_SAMPLES);
+}
+
 // SmoothnessFactor: the factor scaling the aggregated cost of a plane by its agreement with the smoothed plane
 // of the pixel (its point Xs on the pixel ray (u, v, 1), its normal ns, the pixel's normal sigma)
 inline float SmoothnessFactor(const float u, const float v, const float3 Xs, const float3 ns, const float sigmaNormal, const float4 plane)
@@ -814,9 +835,7 @@ __kernel void ProcessPixel(__constant const View* views, __constant const Params
 			minCostIdx = posId;
 		}
 	}
-	float costVector[NUM_VIEWS];
-	MultiViewScorePlane(&cache, ifx, ify, u, v, views, images, depths, plane, lowDepth, costVector);
-	float cost = AggregateMultiViewScores(viewWeights, costVector);
+	float cost = AggregatedPlaneCost(&cache, ifx, ify, u, v, views, images, depths, plane, lowDepth, viewWeights);
 	if (bSmooth)
 		cost *= SmoothnessFactor(u, v, smoothX, smoothNormal, smoothSigmaN, plane);
 	if (minCost < cost) {
@@ -844,8 +863,7 @@ __kernel void ProcessPixel(__constant const View* views, __constant const Params
 	}
 	for (int i = 0; i < numValidPlanes; ++i) {
 		const float4 newPlane = i == 0 ? (float4)(normal, depthPerturbed) : (float4)(i == 1 ? perturbedNormal : i == 2 ? normalRand : surfaceNormal, depth);
-		MultiViewScorePlane(&cache, ifx, ify, u, v, views, images, depths, newPlane, lowDepth, costVector);
-		float costPlane = AggregateMultiViewScores(viewWeights, costVector);
+		float costPlane = AggregatedPlaneCost(&cache, ifx, ify, u, v, views, images, depths, newPlane, lowDepth, viewWeights);
 		if (bSmooth)
 			costPlane *= SmoothnessFactor(u, v, smoothX, smoothNormal, smoothSigmaN, newPlane);
 		if (cost > costPlane) {
