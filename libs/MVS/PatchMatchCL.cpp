@@ -249,8 +249,15 @@ struct SharedDevice {
 	}
 
 	// build the embedded kernels with the given options; the build log is reported on failure
-	cl_program BuildProgram(const std::string& options) {
+	cl_program BuildProgram(std::string options) {
 		TIMER_START();
+		// for measurements only: extra build options of the kernels (ex. -DHW_FILTER=1, see PatchMatchCL.cl)
+		if (const char* const extra = getenv("OPENMVS_OPENCL_BUILD_OPTIONS")) {
+			options += ' ';
+			options += extra;
+			if (program == NULL)
+				VERBOSE("OpenCL: extra kernel build options '%s' set by OPENMVS_OPENCL_BUILD_OPTIONS", extra);
+		}
 		const char* src = kPatchMatchCL;
 		cl_int err;
 		cl_program prog = clCreateProgramWithSource(context, 1, &src, NULL, &err);
