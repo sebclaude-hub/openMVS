@@ -101,9 +101,11 @@ public:
 	#endif // _USE_METAL
 
 	#ifdef _USE_OPENCL
-	// Construct poolSize OpenCL PatchMatch instances; returns false if no OpenCL
-	// GPU device can build the kernels (caller falls back to CPU).
-	bool AllocateCLPool(unsigned poolSize);
+	// Construct poolSize OpenCL PatchMatch instances sharing the device, each with its device
+	// buffers reserved for depth-maps of at most maxViews views of at most maxLayer (references of
+	// at most maxRef); returns false
+	// if no OpenCL GPU device can build the kernels (caller falls back to CPU).
+	bool AllocateCLPool(unsigned poolSize, const cv::Size& maxLayer, IIndex maxViews, const cv::Size& maxRef);
 	// Re-init each instance for the geometric-consistency phase (bump epoch).
 	void ReinitCLPoolForGeom();
 	#endif // _USE_OPENCL
