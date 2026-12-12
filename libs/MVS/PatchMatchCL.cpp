@@ -335,7 +335,7 @@ std::shared_ptr<SharedDevice> AcquireSharedDevice()
 struct CL::PatchMatch::Impl {
 	// the kernels of one program of the shared device, for a number of neighbor views and the geometric consistency
 	struct Program {
-		cl_kernel initializeScore = NULL, processPixel = NULL, filterPlanes = NULL;
+		cl_kernel initializeScore = NULL, processPixel = NULL, filterPlanes = NULL, upscalePlanes = NULL;
 		bool firstLaunch[3] = {true, true, true}; // the first launch of each kernel is timed (lazy compilation)
 		std::map<int, double> bandPixels; // by reference width: pixels of the reference per band
 		int numViews = 0;
@@ -362,6 +362,8 @@ struct CL::PatchMatch::Impl {
 	cl_mem views = NULL, kernelParams = NULL;
 	cl_mem planes = NULL, costs = NULL, randStates = NULL, selectedViews = NULL, lowDepths = NULL;
 	size_t area = 0; // the pixels the per-pixel buffers hold
+	cl_mem indexMaps = NULL; // UpscalePlanes: the source column of each column, then the source row of each row
+	size_t indexMapsSize = 0; // the indices it holds
 	std::vector<cl_float4> hostPlanes;
 	bool reserved = false; // Reserve() was called: growing beyond it is reported
 
@@ -386,7 +388,7 @@ struct CL::PatchMatch::Impl {
 	~Impl() {
 		ReleaseBuffers();
 		for (auto& p: programs)
-			for (cl_kernel k: {p.second.initializeScore, p.second.processPixel, p.second.filterPlanes})
+			for (cl_kernel k: {p.second.initializeScore, p.second.processPixel, p.second.filterPlanes, p.second.upscalePlanes})
 				if (k)
 					clReleaseKernel(k);
 		if (queue)
@@ -406,11 +408,12 @@ struct CL::PatchMatch::Impl {
 		p.initializeScore = clCreateKernel(program, "InitializeScore", &err); CL_CHECK(err);
 		p.processPixel = clCreateKernel(program, "ProcessPixel", &err); CL_CHECK(err);
 		p.filterPlanes = clCreateKernel(program, "FilterPlanes", &err); CL_CHECK(err);
+		p.upscalePlanes = clCreateKernel(program, "UpscalePlanes", &err); CL_CHECK(err);
 		return programs.emplace(key, p).first->second;
 	}
 
 	void ReleaseBuffers() {
-		for (cl_mem* m: {&images, &depths, &views, &kernelParams, &planes, &costs, &randStates, &selectedViews, &lowDepths}) {
+		for (cl_mem* m: {&images, &depths, &views, &kernelParams, &planes, &costs, &randStates, &selectedViews, &lowDepths, &indexMaps}) {
 			if (*m)
 				clReleaseMemObject(*m);
 			*m = NULL;
@@ -418,6 +421,7 @@ struct CL::PatchMatch::Impl {
 		imagesW = imagesH = imagesLayers = 0;
 		depthsW = depthsH = depthsLayers = 0;
 		area = 0;
+		indexMapsSize = 0;
 		hostPlanes = std::vector<cl_float4>();
 	}
 
@@ -577,6 +581,47 @@ struct CL::PatchMatch::Impl {
 		}
 		while (!inFlight.empty())
 			Finish();
+	}
+
+	// whether the planes of a level of the given size can stay on the device for the next one: the costs
+	// buffer holds them meanwhile (InitializeScore overwrites every cost of the next level)
+	bool CanUpscalePlanes(const cv::Size& size) const {
+		return sizeof(cl_float4) * (size_t)size.area() <= sizeof(float) * area;
+	}
+	// the planes of the previous level (prevSize, in the planes buffer) scaled to the next level (size) on
+	// the device as cv::resize INTER_NEAREST does on the host, their depths as the prior (lowDepths); the
+	// index tables come from cv::resize itself (applied to the indices), so that the planes are the same
+	void UpscalePlanes(Program& prog, const cv::Size& prevSize, const cv::Size& size) {
+		ASSERT(CanUpscalePlanes(prevSize) && (size_t)size.area() <= area);
+		cv::Mat1i cols(1, prevSize.width), rows(prevSize.height, 1), xmap, ymap;
+		for (int i = 0; i < prevSize.width; ++i)
+			cols(0, i) = i;
+		for (int i = 0; i < prevSize.height; ++i)
+			rows(i, 0) = i;
+		cv::resize(cols, xmap, cv::Size(size.width, 1), 0, 0, cv::INTER_NEAREST);
+		cv::resize(rows, ymap, cv::Size(1, size.height), 0, 0, cv::INTER_NEAREST);
+		std::vector<cl_int> maps(xmap.begin(), xmap.end());
+		maps.insert(maps.end(), ymap.begin(), ymap.end());
+		if (maps.size() > indexMapsSize) {
+			if (indexMaps)
+				clReleaseMemObject(indexMaps);
+			indexMapsSize = maps.size();
+			indexMaps = CreateBuffer(CL_MEM_READ_ONLY, sizeof(cl_int) * indexMapsSize);
+		}
+		CL_CHECK(clEnqueueWriteBuffer(queue, indexMaps, CL_TRUE, 0, sizeof(cl_int) * maps.size(), maps.data(), 0, NULL, NULL));
+		CL_CHECK(clEnqueueCopyBuffer(queue, planes, costs, 0, 0, sizeof(cl_float4) * (size_t)prevSize.area(), 0, NULL, NULL));
+		const cl_int srcWidth = prevSize.width, width = size.width, height = size.height;
+		CL_CHECK(clSetKernelArg(prog.upscalePlanes, 0, sizeof(cl_mem), &costs));
+		CL_CHECK(clSetKernelArg(prog.upscalePlanes, 1, sizeof(cl_int), &srcWidth));
+		CL_CHECK(clSetKernelArg(prog.upscalePlanes, 2, sizeof(cl_mem), &indexMaps));
+		CL_CHECK(clSetKernelArg(prog.upscalePlanes, 3, sizeof(cl_int), &width));
+		CL_CHECK(clSetKernelArg(prog.upscalePlanes, 4, sizeof(cl_int), &height));
+		CL_CHECK(clSetKernelArg(prog.upscalePlanes, 5, sizeof(cl_mem), &planes));
+		CL_CHECK(clSetKernelArg(prog.upscalePlanes, 6, sizeof(cl_mem), &lowDepths));
+		const size_t local[2] = {PATCHMATCHCL_GROUP_X, PATCHMATCHCL_GROUP_Y};
+		const size_t global[2] = {(size_t)(width + PATCHMATCHCL_GROUP_X - 1) / PATCHMATCHCL_GROUP_X * PATCHMATCHCL_GROUP_X,
+			(size_t)(height + PATCHMATCHCL_GROUP_Y - 1) / PATCHMATCHCL_GROUP_Y * PATCHMATCHCL_GROUP_Y};
+		CL_CHECK(clEnqueueNDRangeKernel(queue, prog.upscalePlanes, 2, NULL, global, local, 0, NULL, NULL));
 	}
 
 	// one pyramid level on the device: InitializeScore, the red-black iterations, FilterPlanes
@@ -741,6 +786,10 @@ bool CL::PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& d
 	const bool bMasked(DepthEstimator::ImportIgnoreMask(*depthData.GetView().pImageData, platforms, depthData.images.front().image.size(), OPTDENSE::nIgnoreMaskLabel, mask));
 	std::vector<ClView> clViews(numImages);
 	size_t numNonFinite = 0;
+	// the device buffers for the full resolution, so that no level grows them: the planes of a level can
+	// then stay on the device for the next one (UpscalePlanes); only the full resolution is read back
+	impl->Reserve(layerW, layerH, (int)numImages, params.bGeomConsistency, depthData.images.front().image.size());
+	cv::Size prevSize; // the size of the previous level, if its planes stayed on the device
 	for (unsigned scaleNumber = totalScaleNumber+1; scaleNumber-- > 0; ) {
 		// initialize
 		const float scale = 1.f / POWI(2, scaleNumber);
@@ -751,10 +800,19 @@ bool CL::PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& d
 		if (scaleNumber != totalScaleNumber) {
 			// all resolutions, but the smallest one, if multi-resolution is enabled
 			params.bLowResProcessed = true;
-			// INTER_NEAREST preserves [dMin, dMax] / normalized-normals / correct-view-IDs
-			cv::resize(lowResDepthMap, depthData.depthMap, size, 0, 0, cv::INTER_NEAREST);
-			cv::resize(lowResNormalMap, depthData.normalMap, size, 0, 0, cv::INTER_NEAREST);
-			cv::resize(lowResViewsMap, depthData.viewsMap, size, 0, 0, cv::INTER_NEAREST);
+			if (prevSize.area() > 0) {
+				// the planes are scaled on the device; the maps receive the read-back of the full resolution
+				if (scaleNumber == 0) {
+					depthData.depthMap.create(size);
+					depthData.normalMap.create(size);
+					depthData.viewsMap.create(size);
+				}
+			} else {
+				// INTER_NEAREST preserves [dMin, dMax] / normalized-normals / correct-view-IDs
+				cv::resize(lowResDepthMap, depthData.depthMap, size, 0, 0, cv::INTER_NEAREST);
+				cv::resize(lowResNormalMap, depthData.normalMap, size, 0, 0, cv::INTER_NEAREST);
+				cv::resize(lowResViewsMap, depthData.viewsMap, size, 0, 0, cv::INTER_NEAREST);
+			}
 		} else {
 			if (totalScaleNumber > 0) {
 				// smallest resolution, when multi-resolution is enabled
@@ -838,30 +896,42 @@ bool CL::PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& d
 		const ClParams clParams = {params.fDepthMin, params.fDepthMax, params.nInitTopK, params.bLowResProcessed ? 1 : 0, params.fThresholdKeepCost};
 		CL_CHECK(clEnqueueWriteBuffer(impl->queue, impl->kernelParams, CL_TRUE, 0, sizeof(ClParams), &clParams, 0, NULL, NULL));
 
-		// load depth-map and normal-map into device memory
-		ASSERT(depthData.depthMap.size() == size && depthData.normalMap.size() == size);
+		// load depth-map and normal-map into device memory, or scale the planes of the previous level there
 		const size_t area = (size_t)size.area();
 		cl_float4* const estimates = impl->hostPlanes.data();
-		for (int r = 0; r < depthData.depthMap.rows; ++r) {
-			const int baseIndex = r * depthData.depthMap.cols;
-			for (int c = 0; c < depthData.depthMap.cols; ++c) {
-				const Normal& n = depthData.normalMap(r, c);
-				cl_float4& depthNormal = estimates[baseIndex + c];
-				depthNormal.s[0] = n.x; depthNormal.s[1] = n.y; depthNormal.s[2] = n.z;
-				depthNormal.s[3] = depthData.depthMap(r, c);
+		if (prevSize.area() > 0) {
+			ASSERT(params.bLowResProcessed);
+			impl->UpscalePlanes(prog, prevSize, size);
+		} else {
+			ASSERT(depthData.depthMap.size() == size && depthData.normalMap.size() == size);
+			for (int r = 0; r < depthData.depthMap.rows; ++r) {
+				const int baseIndex = r * depthData.depthMap.cols;
+				for (int c = 0; c < depthData.depthMap.cols; ++c) {
+					const Normal& n = depthData.normalMap(r, c);
+					cl_float4& depthNormal = estimates[baseIndex + c];
+					depthNormal.s[0] = n.x; depthNormal.s[1] = n.y; depthNormal.s[2] = n.z;
+					depthNormal.s[3] = depthData.depthMap(r, c);
+				}
+			}
+			CL_CHECK(clEnqueueWriteBuffer(impl->queue, impl->planes, CL_TRUE, 0, sizeof(cl_float4) * area, estimates, 0, NULL, NULL));
+			// load low resolution depth-map into device memory
+			if (params.bLowResProcessed) {
+				ASSERT(depthData.depthMap.isContinuous());
+				CL_CHECK(clEnqueueWriteBuffer(impl->queue, impl->lowDepths, CL_TRUE, 0, sizeof(float) * area, depthData.depthMap.ptr<float>(), 0, NULL, NULL));
 			}
 		}
-		CL_CHECK(clEnqueueWriteBuffer(impl->queue, impl->planes, CL_TRUE, 0, sizeof(cl_float4) * area, estimates, 0, NULL, NULL));
-		// load low resolution depth-map into device memory
-		if (params.bLowResProcessed) {
-			ASSERT(depthData.depthMap.isContinuous());
-			CL_CHECK(clEnqueueWriteBuffer(impl->queue, impl->lowDepths, CL_TRUE, 0, sizeof(float) * area, depthData.depthMap.ptr<float>(), 0, NULL, NULL));
-		}
 
-		// run the kernels, then read back the planes, the costs (into the confidence-map, if any) and
-		// the selected views (bit-mask, into the views-map)
-		ASSERT(!depthData.viewsMap.empty() && depthData.viewsMap.isContinuous() && depthData.viewsMap.size() == size);
+		// run the kernels; the planes of a sub-resolution stay on the device for the next level, if they fit
+		// the buffer that holds them meanwhile; else read back the planes, the costs (into the confidence-map,
+		// if any) and the selected views (bit-mask, into the views-map)
 		impl->Run(prog, params, size.width, size.height);
+		// (so the check for non-finite values covers only the full resolution)
+		if (scaleNumber > 0 && impl->CanUpscalePlanes(size)) {
+			prevSize = size;
+			continue;
+		}
+		prevSize = cv::Size();
+		ASSERT(!depthData.viewsMap.empty() && depthData.viewsMap.isContinuous() && depthData.viewsMap.size() == size);
 		CL_CHECK(clEnqueueReadBuffer(impl->queue, impl->planes, CL_FALSE, 0, sizeof(cl_float4) * area, estimates, 0, NULL, NULL));
 		if (!depthData.confMap.empty()) {
 			ASSERT(depthData.confMap.isContinuous() && depthData.confMap.size() == size);
