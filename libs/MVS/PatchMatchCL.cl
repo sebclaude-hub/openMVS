@@ -42,7 +42,8 @@
 //    view center instead of as the difference of two absolute pixel positions; the first stage (up
 //    to the sampled depth) is never contracted and uses correctly rounded divisions.
 // Images and depth-maps are image2d_array_t (CL_R/CL_FLOAT, one layer per view, the size of the largest
-// view), bilinearly interpolated in software with the clamping of each view's own size.
+// view), with the clamping of each view's own size. The neighbor images are interpolated by the texture
+// unit (HW_FILTER below), the depth-maps bilinearly in software (their errors grow with the distance).
 //
 // Random numbers: a 32-bit PCG per pixel as in PatchMatchMetal.metal (seeded x*1973 + y*9277 + 1234,
 // uniform in [0,1) on a 2^-24 grid) instead of curand; the helpers drawing from it are never contracted
@@ -51,10 +52,12 @@
 // Build options of the PatchMatch kernels (InitializeScore, ProcessPixel, FilterPlanes; one program per pair):
 //   -DNUM_VIEWS=n  the number of neighbor views (required, else only ScoreSamples is built)
 //   -DGEOM=0|1     add the geometric consistency of the neighbor depth-maps to the costs
-// Build option (measurement aid only, not used by DensifyPointCloud): -DHW_FILTER=1 samples the neighbor
-// images in ScorePlane with the hardware bilinear filter (sampler), the coordinates clamped to the view;
-// -DHW_FILTER=2 the same without the clamp (wrong near the border of a view smaller than its layer). The
-// filter weights have only 8 bits on AMD GCN, so the costs differ from the software interpolation.
+//   -DHW_FILTER=1  (default) the neighbor images in ScorePlane with the hardware bilinear filter (sampler),
+//                  the coordinates clamped to the view; the filter weights have only 8 bits on AMD GCN, so
+//                  the costs differ slightly from the software interpolation (depth-map stage ~1.8x faster)
+//   -DHW_FILTER=0  the software bilinear interpolation of the images (the step checks against a float
+//                  reference use it); -DHW_FILTER=2 the hardware filter without the clamp (measurement aid
+//                  only, wrong near the border of a view smaller than its layer)
 // Build options (negative tests only, never in production):
 //   -DGEGENPROBE_PHOTO=1  the color sigma of the bilateral weights 0.1 instead of 25/255
 //   -DGEGENPROBE_GEO=1    the depth-maps sampled without the texel-center offset
@@ -66,7 +69,7 @@
 #define GEOM 0
 #endif
 #ifndef HW_FILTER
-#define HW_FILTER 0
+#define HW_FILTER 1
 #endif
 #ifndef GEGENPROBE_PHOTO
 #define GEGENPROBE_PHOTO 0
