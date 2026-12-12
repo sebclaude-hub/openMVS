@@ -56,8 +56,11 @@ using namespace MVS;
 // options every program of PatchMatchCL.cl is built with
 #define PATCHMATCHCL_BUILD_OPTIONS "-cl-std=CL1.2"
 
-// the work-group of every kernel: 64 work-items along a row (one wavefront on AMD GCN)
-#define PATCHMATCHCL_GROUP_SIZE 64
+// the work-group of every kernel: 8x8 work-items (one wavefront on AMD GCN); a square block of pixels
+// reads a smaller area of the neighbor images than a row of 64 (ProcessPixel on a Radeon 550X: -18..-22%
+// against 64x1); the bands are a multiple of its height, except the last one
+#define PATCHMATCHCL_GROUP_X 8
+#define PATCHMATCHCL_GROUP_Y 8
 
 // the row bands of a pass (entwurf 9.5): each band is its own submission, so that no submission
 // comes near the GPU watchdog (2 s on amdgpu); the band height follows the measured time of the
@@ -69,7 +72,7 @@ using namespace MVS;
 #define PATCHMATCHCL_BAND_TARGET_MS 200.0
 #define PATCHMATCHCL_BAND_FIRST_PIXELS (128*2560)
 #define PATCHMATCHCL_BAND_GROWTH 1.25
-#define PATCHMATCHCL_BAND_MIN_ROWS 16
+#define PATCHMATCHCL_BAND_MIN_ROWS 16 // a multiple of PATCHMATCHCL_GROUP_Y
 
 // an OpenCL call that fails leaves the device state unknown: report it and stop, as the CUDA backend does
 #define CL_CHECK(call) CheckCL((call), #call, __FILE__, __LINE__)
@@ -498,8 +501,8 @@ struct CL::PatchMatch::Impl {
 	// row of the band; rowItems work-items per row; bAdapt: the band time steers the band height
 	// (ProcessPixel); at most two bands are queued, the older one is awaited before the next is sent
 	void RunBands(cl_kernel kernel, cl_uint argY0, size_t rowItems, int width, int height, bool bAdapt, double& bandPixels, bool& firstLaunch, const char* name) {
-		const size_t local[2] = {PATCHMATCHCL_GROUP_SIZE, 1};
-		const size_t globalX = (rowItems + PATCHMATCHCL_GROUP_SIZE - 1) / PATCHMATCHCL_GROUP_SIZE * PATCHMATCHCL_GROUP_SIZE;
+		const size_t local[2] = {PATCHMATCHCL_GROUP_X, PATCHMATCHCL_GROUP_Y};
+		const size_t globalX = (rowItems + PATCHMATCHCL_GROUP_X - 1) / PATCHMATCHCL_GROUP_X * PATCHMATCHCL_GROUP_X;
 		struct Band { cl_event ev; int rows; };
 		std::deque<Band> inFlight;
 		const auto Finish = [&]() {
@@ -518,8 +521,9 @@ struct CL::PatchMatch::Impl {
 		};
 		int rows = 0;
 		for (int y0 = 0; y0 < height; y0 += rows) {
-			rows = MINF(MAXF((int)(bandPixels / width) & ~1, PATCHMATCHCL_BAND_MIN_ROWS), height - y0);
-			const size_t global[2] = {globalX, (size_t)rows};
+			rows = MINF(MAXF((int)(bandPixels / width) / PATCHMATCHCL_GROUP_Y * PATCHMATCHCL_GROUP_Y, PATCHMATCHCL_BAND_MIN_ROWS), height - y0);
+			// the last band rounded up to whole work-groups: the kernels skip the rows beyond the image
+			const size_t global[2] = {globalX, ((size_t)rows + PATCHMATCHCL_GROUP_Y - 1) / PATCHMATCHCL_GROUP_Y * PATCHMATCHCL_GROUP_Y};
 			CL_CHECK(clSetKernelArg(kernel, argY0, sizeof(cl_int), &y0));
 			Band band;
 			band.rows = rows;
