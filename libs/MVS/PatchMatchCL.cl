@@ -64,6 +64,7 @@
 //   -DGEGENPROBE_RNG=1    the random seed 1235 instead of 1234
 //   -DGEGENPROBE_FILTER=1 FilterPlanes ignores the cost threshold (drops only planes without depth)
 //   -DGEGENPROBE_SMOOTH=1 ProcessPixel lowers the cost on the smoothed plane by 0.1 instead of 0.2
+//   -DGEGENPROBE_UPSCALE=1 UpscalePlanes reads the plane one column off
 
 #ifndef GEOM
 #define GEOM 0
@@ -85,6 +86,9 @@
 #endif
 #ifndef GEGENPROBE_SMOOTH
 #define GEGENPROBE_SMOOTH 0
+#endif
+#ifndef GEGENPROBE_UPSCALE
+#define GEGENPROBE_UPSCALE 0
 #endif
 
 
