@@ -362,6 +362,7 @@ struct CL::PatchMatch::Impl {
 	cl_mem views = NULL, kernelParams = NULL;
 	cl_mem planes = NULL, costs = NULL, randStates = NULL, selectedViews = NULL, lowDepths = NULL;
 	size_t area = 0; // the pixels the per-pixel buffers hold
+	size_t costsBytes = 0; // the size of the costs buffer: it also holds the planes of a sub-resolution (UpscalePlanes)
 	cl_mem indexMaps = NULL; // UpscalePlanes: the source column of each column, then the source row of each row
 	size_t indexMapsSize = 0; // the indices it holds
 	std::vector<cl_float4> hostPlanes;
@@ -420,7 +421,7 @@ struct CL::PatchMatch::Impl {
 		}
 		imagesW = imagesH = imagesLayers = 0;
 		depthsW = depthsH = depthsLayers = 0;
-		area = 0;
+		area = costsBytes = 0;
 		indexMapsSize = 0;
 		hostPlanes = std::vector<cl_float4>();
 	}
@@ -487,7 +488,10 @@ struct CL::PatchMatch::Impl {
 				}
 			area = areaRef;
 			planes = CreateBuffer(CL_MEM_READ_WRITE, sizeof(cl_float4) * area);
-			costs = CreateBuffer(CL_MEM_READ_WRITE, sizeof(float) * area);
+			// the planes of the half resolution, the largest sub-resolution, need a little more than a quarter of
+			// the costs buffer when a side of the reference is odd: (w/2+1)*(h/2+1) bounds the rounded size
+			costsBytes = MAXF(sizeof(float) * area, sizeof(cl_float4) * (size_t)(sizeRef.width/2 + 1) * (size_t)(sizeRef.height/2 + 1));
+			costs = CreateBuffer(CL_MEM_READ_WRITE, costsBytes);
 			randStates = CreateBuffer(CL_MEM_READ_WRITE, sizeof(uint32_t) * area);
 			selectedViews = CreateBuffer(CL_MEM_READ_WRITE, sizeof(uint32_t) * area);
 			lowDepths = CreateBuffer(CL_MEM_READ_ONLY, sizeof(float) * area);
@@ -586,7 +590,7 @@ struct CL::PatchMatch::Impl {
 	// whether the planes of a level of the given size can stay on the device for the next one: the costs
 	// buffer holds them meanwhile (InitializeScore overwrites every cost of the next level)
 	bool CanUpscalePlanes(const cv::Size& size) const {
-		return sizeof(cl_float4) * (size_t)size.area() <= sizeof(float) * area;
+		return sizeof(cl_float4) * (size_t)size.area() <= costsBytes;
 	}
 	// the planes of the previous level (prevSize, in the planes buffer) scaled to the next level (size) on
 	// the device as cv::resize INTER_NEAREST does on the host, their depths as the prior (lowDepths); the
@@ -930,8 +934,12 @@ bool CL::PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& d
 			prevSize = size;
 			continue;
 		}
+		// the maps of a level after one whose planes stayed on the device are not allocated yet
 		prevSize = cv::Size();
-		ASSERT(!depthData.viewsMap.empty() && depthData.viewsMap.isContinuous() && depthData.viewsMap.size() == size);
+		depthData.depthMap.create(size);
+		depthData.normalMap.create(size);
+		depthData.viewsMap.create(size);
+		ASSERT(depthData.viewsMap.isContinuous());
 		CL_CHECK(clEnqueueReadBuffer(impl->queue, impl->planes, CL_FALSE, 0, sizeof(cl_float4) * area, estimates, 0, NULL, NULL));
 		if (!depthData.confMap.empty()) {
 			ASSERT(depthData.confMap.isContinuous() && depthData.confMap.size() == size);
