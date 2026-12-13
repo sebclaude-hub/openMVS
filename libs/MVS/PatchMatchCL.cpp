@@ -70,11 +70,15 @@ using namespace MVS;
 // (on pipes within 6% for 99% of the bands); in the first half-iteration the band follows the cost
 // per pixel of the last measured band (two bands back, as two are queued), per program (the cost
 // grows with the views) and reference width (the cost per pixel grows with the image size: caches),
-// shrinking at once and growing by at most a quarter per band, so it may overshoot (pipes: up to
-// 335 ms); smaller bands there cost time (each band ends with the GPU draining, the bands of the
-// workers do not overlap: half the target in the first half-iteration +0.6% on pipes); the first band
-// of a program covers PATCHMATCHCL_BAND_FIRST_PIXELS*5/NUM_VIEWS pixels of the reference (~200 ms for
-// 5 views with geometric consistency at a width of 2560 on a Radeon 550X at 25 W)
+// shrinking at once and growing by at most a quarter per band; half the target there cost 0.6% on
+// pipes (not at the band ends on the GPU: ~0.06 ms each, the bands of the workers do not overlap,
+// so a larger target would not pay either). The first bands of a level would so follow the cost of the
+// previous image, while a whole half-iteration now takes only one or two bands (pipes: up to 280 ms);
+// instead they follow the time InitializeScore took on this image, times the largest ratio of the
+// first half-iteration to it seen so far at this reference width by any worker (pipes: 6.4..8.9, the
+// same for the photometric and the geometric pass). The first band of a program covers
+// PATCHMATCHCL_BAND_FIRST_PIXELS*5/NUM_VIEWS pixels of the reference (~200 ms for 5 views with
+// geometric consistency at a width of 2560 on a Radeon 550X at 25 W, before the hardware filtering)
 #define PATCHMATCHCL_BAND_TARGET_MS 200.0
 #define PATCHMATCHCL_BAND_FIRST_PIXELS (128*2560)
 #define PATCHMATCHCL_BAND_GROWTH 1.25
@@ -223,6 +227,9 @@ struct SharedDevice {
 	// the programs by (NUM_VIEWS, GEOM), built at the first request of any worker
 	std::mutex mutex;
 	std::map<std::pair<int,int>, cl_program> programs;
+	// the row bands (under mutex): by reference width, the largest ratio of the time of the first
+	// half-iteration of a level to that of its InitializeScore seen by any worker
+	std::map<int, double> firstPerInit;
 
 	explicit SharedDevice(cl_device_id _device) : device(_device) {
 		ASSERT(device != NULL);
@@ -522,12 +529,13 @@ struct CL::PatchMatch::Impl {
 	// row of the band; rowItems work-items per row; rowCost (ProcessPixel): the band time steers the band
 	// height; in: the cost in ms per block of PATCHMATCHCL_GROUP_Y rows of the previous pass (empty if
 	// none), out: that of this pass; at most two bands are queued, the older one is awaited before the
-	// next is sent
-	void RunBands(cl_kernel kernel, cl_uint argY0, size_t rowItems, int width, int height, double& bandPixels, bool& firstLaunch, const char* name, std::vector<float>* rowCost = NULL) {
+	// next is sent; returns the time of the bands in ms
+	double RunBands(cl_kernel kernel, cl_uint argY0, size_t rowItems, int width, int height, double& bandPixels, bool& firstLaunch, const char* name, std::vector<float>* rowCost = NULL) {
 		const size_t local[2] = {PATCHMATCHCL_GROUP_X, PATCHMATCHCL_GROUP_Y};
 		const size_t globalX = (rowItems + PATCHMATCHCL_GROUP_X - 1) / PATCHMATCHCL_GROUP_X * PATCHMATCHCL_GROUP_X;
 		struct Band { cl_event ev; int rows; int y0; };
 		std::deque<Band> inFlight;
+		double totalMs = 0;
 		const int numBlocks = (height + PATCHMATCHCL_GROUP_Y - 1) / PATCHMATCHCL_GROUP_Y;
 		const std::vector<float> prevCost(rowCost && (int)rowCost->size() == numBlocks ? std::move(*rowCost) : std::vector<float>());
 		if (rowCost)
@@ -538,6 +546,7 @@ struct CL::PatchMatch::Impl {
 			CL_CHECK(clWaitForEvents(1, &band.ev));
 			const double ms = EventMs(band.ev);
 			CL_CHECK(clReleaseEvent(band.ev));
+			totalMs += ms;
 			longestBandMsDepthMap = MAXF(longestBandMsDepthMap, ms);
 			if (rowCost && ms > 0) {
 				// the pixels of a band of the target time, growing by at most PATCHMATCHCL_BAND_GROWTH beyond
@@ -585,6 +594,7 @@ struct CL::PatchMatch::Impl {
 		}
 		while (!inFlight.empty())
 			Finish();
+		return totalMs;
 	}
 
 	// whether the planes of a level of the given size can stay on the device for the next one: the costs
@@ -634,7 +644,14 @@ struct CL::PatchMatch::Impl {
 		cl_mem buffers[] = {views, kernelParams, images, depths, planes, lowDepths, costs, randStates, selectedViews};
 		for (cl_uint a = 0; a < 9; ++a)
 			CL_CHECK(clSetKernelArg(prog.initializeScore, a, sizeof(cl_mem), &buffers[a]));
-		RunBands(prog.initializeScore, 9, (size_t)width, width, height, bandPixels, prog.firstLaunch[0], "InitializeScore");
+		const double initMs = RunBands(prog.initializeScore, 9, (size_t)width, width, height, bandPixels, prog.firstLaunch[0], "InitializeScore");
+		// the first bands of ProcessPixel from the time of InitializeScore on this image
+		if (initMs > 0) {
+			const SharedDevice::Lock lock(shared->mutex);
+			const auto ratio = shared->firstPerInit.find(width);
+			if (ratio != shared->firstPerInit.end())
+				bandPixels = PATCHMATCHCL_BAND_TARGET_MS * width * height / (ratio->second * initMs);
+		}
 		for (cl_uint a = 0; a < 9; ++a)
 			CL_CHECK(clSetKernelArg(prog.processPixel, a, sizeof(cl_mem), &buffers[a]));
 		std::vector<float> rowCost; // of the last half-iteration of this level
@@ -642,7 +659,12 @@ struct CL::PatchMatch::Impl {
 			CL_CHECK(clSetKernelArg(prog.processPixel, 9, sizeof(cl_int), &iter));
 			for (cl_int parity = 0; parity < 2; ++parity) { // black, then red
 				CL_CHECK(clSetKernelArg(prog.processPixel, 10, sizeof(cl_int), &parity));
-				RunBands(prog.processPixel, 11, (size_t)(width + 1) / 2, width, height, bandPixels, prog.firstLaunch[1], "ProcessPixel", &rowCost);
+				const double ms = RunBands(prog.processPixel, 11, (size_t)(width + 1) / 2, width, height, bandPixels, prog.firstLaunch[1], "ProcessPixel", &rowCost);
+				if (iter == 0 && parity == 0 && initMs > 0) {
+					const SharedDevice::Lock lock(shared->mutex);
+					double& r = shared->firstPerInit[width];
+					r = MAXF(r, ms / initMs);
+				}
 			}
 		}
 		if (params.fThresholdKeepCost > 0) {
