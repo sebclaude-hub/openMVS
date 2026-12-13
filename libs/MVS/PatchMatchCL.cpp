@@ -459,6 +459,12 @@ struct CL::PatchMatch::Impl {
 			(cl_ulong)width * (cl_ulong)height * (cl_ulong)layers * sizeof(float) <= shared->maxAlloc;
 	}
 
+	// whether the per-pixel buffers of a reference of the given size fit the device limit (one allocation
+	// each): the planes (16 B a pixel) are the largest, the costs buffer is at most as large (costsBytes)
+	bool FitsReference(const cv::Size& size) const {
+		return (cl_ulong)size.width * (cl_ulong)size.height * sizeof(cl_float4) <= shared->maxAlloc;
+	}
+
 	// grow the device buffers to hold the views of a level: every layer as large as the largest view,
 	// the per-pixel buffers as large as the reference; growing beyond what Reserve() set is reported,
 	// because the replaced buffers stay resident for a while (the driver frees them lazily)
@@ -501,7 +507,7 @@ struct CL::PatchMatch::Impl {
 			costs = CreateBuffer(CL_MEM_READ_WRITE, costsBytes);
 			randStates = CreateBuffer(CL_MEM_READ_WRITE, sizeof(uint32_t) * area);
 			selectedViews = CreateBuffer(CL_MEM_READ_WRITE, sizeof(uint32_t) * area);
-			lowDepths = CreateBuffer(CL_MEM_READ_ONLY, sizeof(float) * area);
+			lowDepths = CreateBuffer(CL_MEM_READ_WRITE, sizeof(float) * area); // UpscalePlanes writes it
 			hostPlanes.resize(area);
 		}
 		if (bGrown && reserved)
@@ -754,7 +760,7 @@ void CL::PatchMatch::Init(bool bGeomConsistency)
 void CL::PatchMatch::Reserve(const cv::Size& layerSize, int numImages, const cv::Size& refSize, bool bGeomConsistency)
 {
 	ASSERT(impl->valid && layerSize.area() > 0 && refSize.area() > 0 && numImages > 1);
-	if (!impl->FitsImageArray(layerSize.width, layerSize.height, numImages))
+	if (!impl->FitsImageArray(layerSize.width, layerSize.height, numImages) || !impl->FitsReference(refSize))
 		return; // such depth-maps go to the CPU (EstimateDepthMap)
 	impl->Reserve(layerSize.width, layerSize.height, numImages, bGeomConsistency, refSize);
 	impl->reserved = true;
@@ -779,7 +785,8 @@ bool CL::PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& d
 	ASSERT(numImages - 1 <= OPTDENSE::MAX_ESTIMATION_NEIGHBORS);
 
 	// what this backend cannot estimate goes to the CPU, decided before anything is changed: spherical
-	// views, and images whose arrays exceed the device limits at full resolution (the largest level)
+	// views, and images whose arrays or per-pixel buffers exceed the device limits at full resolution (the
+	// largest level)
 	int layerW = 0, layerH = 0;
 	for (const DepthData::ViewData& view: depthData.images) {
 		if (view.IsSpherical())
@@ -787,7 +794,7 @@ bool CL::PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& d
 		layerW = MAXF(layerW, view.image.cols);
 		layerH = MAXF(layerH, view.image.rows);
 	}
-	if (!impl->FitsImageArray(layerW, layerH, (int)numImages) ||
+	if (!impl->FitsImageArray(layerW, layerH, (int)numImages) || !impl->FitsReference(depthData.images.front().image.size()) ||
 		(params.bGeomConsistency && !impl->FitsImageArray(layerW, layerH, (int)numImages - 1))) {
 		VERBOSE("OpenCL: the %u images of %dx%d exceed the device limits; depth-map %u estimated on the CPU",
 			numImages, layerW, layerH, depthData.GetView().GetID());
