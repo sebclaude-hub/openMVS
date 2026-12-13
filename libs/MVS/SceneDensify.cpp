@@ -3253,15 +3253,18 @@ unsigned DenseWorkerPoolSize(unsigned requested, unsigned maxWorkers,
 	}
 	#elif defined(_USE_OPENCL)
 	// same for the OpenCL device: each worker reserves its buffers for the largest depth-map once
-	// (CL::PatchMatch::Reserve); the context, the programs and the kernels' scratch, shared by all
-	// workers, are covered by the fifth of the free memory left unused
+	// (CL::PatchMatch::Reserve), estimated with some margin (WorkerDeviceMemory); a twentieth of the
+	// device stays unused, and 64MB cover the context, the programs and the kernels' scratch shared by
+	// all workers (measured ~34MB on radeonsi/Polaris)
 	size_t freeDevice(0), totalDevice(0);
 	cv::Size maxLayer, maxRef;
 	IIndex maxViews;
 	MaxPinholeDepthMapViews(sceneImages, images, arrDepthData, maxLayer, maxRef, maxViews);
 	if (maxViews > 1 && CL::DeviceMemory(freeDevice, totalDevice)) {
 		const size_t deviceWorker(CL::WorkerDeviceMemory(maxLayer, (int)maxViews, maxRef, OPTDENSE::nEstimationGeometricIters > 0));
-		const unsigned deviceWorkers(MAXF((unsigned)(freeDevice * 4 / 5 / deviceWorker), 1u));
+		const size_t deviceShared(totalDevice / 20 + ((size_t)64 << 20));
+		const size_t deviceBudget(freeDevice > deviceShared ? freeDevice - deviceShared : 0);
+		const unsigned deviceWorkers(MAXF((unsigned)(deviceBudget / deviceWorker), 1u));
 		if (deviceWorkers < poolSize) {
 			VERBOSE("Depth-map estimation limited to %u workers (%u requested): %.1fGB free on device, %.1fGB needed per worker",
 				deviceWorkers, poolSize, (double)freeDevice/(1024*1024*1024), (double)deviceWorker/(1024*1024*1024));
