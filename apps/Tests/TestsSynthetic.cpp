@@ -1275,7 +1275,10 @@ bool MVS::SyntheticMixedGPUTest(bool forceCPU)
 // of the synthetic scene, for every pair of camera models: a cube face of the middle panorama against
 // the faces and the panoramas of the two others, then that panorama against the same views; OpenCL
 // (pinhole cameras only): the face against the faces of the two others, and the GPU declines (the
-// caller falls back to the CPU sweep) the panorama against them and the face against them and a panorama
+// caller falls back to the CPU sweep) the panorama against them and the face against them and a panorama;
+// OpenCL also: the face against the faces with the confidence missing at a third of the neighbors and the
+// normals at another third (the CPU sweep takes cN = 1 and skips the normal gate there), and the face
+// without normals of its own (no normal agreement of the intra-map prior and of the neighbor votes)
 bool MVS::GPUConfidenceTest(bool forceCPU)
 {
 	#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
@@ -1310,7 +1313,8 @@ bool MVS::GPUConfidenceTest(bool forceCPU)
 	OPTDENSE::init();
 	OPTDENSE::update();
 	// the references and their neighbors, and whether the GPU recalibrates them
-	struct Case { IIndex idxRef; IIndexArr neighborIDs; bool bGPU; };
+	enum Strip { STRIP_NONE, STRIP_NEIGHBORS, STRIP_REF_NORMALS };
+	struct Case { IIndex idxRef; IIndexArr neighborIDs; bool bGPU; Strip strip; };
 	std::vector<Case> cases;
 	#ifdef _USE_OPENCL
 	// the pool reserves its buffers for the views of the scene (pinhole or not, as large as the largest)
@@ -1332,17 +1336,19 @@ bool MVS::GPUConfidenceTest(bool forceCPU)
 	ASSERT(faceIDs.size() == 12 && idxPanoN != NO_ID);
 	IIndexArr faceAndPanoIDs(faceIDs);
 	faceAndPanoIDs.push_back(idxPanoN);
-	cases.push_back({idxFace, faceIDs, true});
-	cases.push_back({idxPano, faceIDs, false});
-	cases.push_back({idxFace, faceAndPanoIDs, false});
+	cases.push_back({idxFace, faceIDs, true, STRIP_NONE});
+	cases.push_back({idxFace, faceIDs, true, STRIP_NEIGHBORS});
+	cases.push_back({idxFace, faceIDs, true, STRIP_REF_NORMALS});
+	cases.push_back({idxPano, faceIDs, false, STRIP_NONE});
+	cases.push_back({idxFace, faceAndPanoIDs, false, STRIP_NONE});
 	#else
 	#ifdef _USE_CUDA
 	const auto allocatePool([](DepthMapsData& depthMaps, const Scene&) { return depthMaps.AllocateCudaPool(1); });
 	#else
 	const auto allocatePool([](DepthMapsData& depthMaps, const Scene&) { return depthMaps.AllocateMetalPool(1); });
 	#endif
-	cases.push_back({idxFace, neighborIDs, true});
-	cases.push_back({idxPano, neighborIDs, true});
+	cases.push_back({idxFace, neighborIDs, true, STRIP_NONE});
+	cases.push_back({idxPano, neighborIDs, true, STRIP_NONE});
 	#endif
 	// the noisy estimates of a view: depth within 0.2% of the GT, 5% outliers within 20%, the
 	// confidence uniform in [0.2,1]
@@ -1399,13 +1405,29 @@ bool MVS::GPUConfidenceTest(bool forceCPU)
 			depthData.confMap = estimates[0].confMap.clone();
 			return depthData;
 		});
-		const char* const refName(views[idxRef].face < 0 ? "panorama" : "face");
+		// the cases without the confidence or the normals of some views (the inputs the GPU switches on)
+		const auto strip([&](DepthData& depthData) {
+			if (testCase.strip == STRIP_NEIGHBORS) {
+				for (size_t i = 1; i < depthData.images.size(); ++i) {
+					if (i % 3 == 1)
+						depthData.images[i].confMap.release();
+					else if (i % 3 == 2)
+						depthData.images[i].normalMap.release();
+				}
+			} else if (testCase.strip == STRIP_REF_NORMALS) {
+				depthData.normalMap.release();
+			}
+		});
+		const char* const refName(views[idxRef].face < 0 ? "panorama" : testCase.strip == STRIP_NEIGHBORS ? "face (neighbors without confidence or normals)" :
+			testCase.strip == STRIP_REF_NORMALS ? "face (without normals)" : "face");
 		DepthMapsData depthMaps(scene);
 		if (!allocatePool(depthMaps, scene) || !depthMaps.HasGPUConfidence()) {
 			VERBOSE("ERROR: GPUConfidenceTest: the %s PatchMatch can not be created!", SYNTH_GPU_BACKEND);
 			return false;
 		}
 		DepthData depthDataCPU(makeDepthData()), depthDataGPU(makeDepthData());
+		strip(depthDataCPU);
+		strip(depthDataGPU);
 		if (!testCase.bGPU) {
 			// the GPU declines before changing the confidence: the caller recalibrates it on the CPU
 			if (depthMaps.AdjustConfidenceGPU(depthDataGPU) || cv::norm(depthDataGPU.confMap, estimates[0].confMap, cv::NORM_INF) != 0) {
