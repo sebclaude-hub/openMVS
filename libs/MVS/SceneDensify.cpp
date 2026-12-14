@@ -814,7 +814,7 @@ static ConfRefine::Params MakeConfRefineParams()
 	p.epsConf = MAXF(0.5f*p.minConfidence, 1e-6f);
 	return p;
 }
-#if defined(_USE_CUDA) || defined(_USE_METAL)
+#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
 // defined alongside AdjustConfidenceGPU below
 static bool MakeConfAdjustRequest(const DepthData& depthDataRef, ConfAdjustRequest& request);
 
@@ -828,7 +828,7 @@ static bool IsFusedConfidenceIteration(int nGeometricIter)
 		(OPTDENSE::nOptimize & OPTDENSE::OPTIMIZE) == 0 &&
 		OPTDENSE::bEstimateConfidenceGPU;
 }
-#endif // _USE_CUDA || _USE_METAL
+#endif // _USE_CUDA || _USE_METAL || _USE_OPENCL
 
 bool DepthMapsData::HasGPUConfidence() const
 {
@@ -907,10 +907,17 @@ bool DepthMapsData::EstimateDepthMap(IIndex idxImage, int nGeometricIter)
 
 	#ifdef _USE_OPENCL
 	if (!pmCLPool.empty()) {
-		// the OpenCL backend has no fused confidence yet (the epilogue recalibrates it), and a
-		// depth-map it cannot estimate (spherical views, images beyond the device limits) falls
-		// through to the CPU
-		if (GetCLWorker().EstimateDepthMap(scene.platforms, arrDepthData[idxImage]))
+		// the fused confidence recalibration, as for CUDA above (pinhole cameras only: the request of
+		// a spherical reference is not made, a spherical neighbor is declined); a depth-map the backend
+		// cannot estimate (spherical views, images beyond the device limits) falls through to the CPU
+		DepthData& depthData(arrDepthData[idxImage]);
+		ConfAdjustRequest confRequest;
+		ConfAdjustRequest* const pConfRequest(IsFusedConfidenceIteration(nGeometricIter) &&
+			!depthData.GetView().IsSpherical() && MakeConfAdjustRequest(depthData, confRequest) ? &confRequest : NULL);
+		const bool bEstimated(GetCLWorker().EstimateDepthMap(scene.platforms, depthData, pConfRequest));
+		if (pConfRequest)
+			depthData.bConfAdjusted = confRequest.done;
+		if (bEstimated)
 			return true;
 		// the CPU estimation of such a depth-map uses all the threads itself: the pool workers falling
 		// back to it take turns (several at once under a pool of 4 workers ran for minutes instead of
