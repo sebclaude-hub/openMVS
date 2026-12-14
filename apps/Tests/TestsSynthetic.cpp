@@ -871,7 +871,7 @@ String CloudEvaluator::Print() const
 struct SynthDenseOptions {
 	unsigned maxViews = 0; // neighbor views of a depth-map
 	unsigned maxThreads = 0;
-	bool gpu = false; // GPU PatchMatch (CUDA, or Metal on Apple); the caller checks SynthGPUAvailable()
+	bool gpu = false; // GPU PatchMatch (CUDA, Metal on Apple, or OpenCL for pinhole views); the caller checks SynthGPUAvailable()
 	unsigned fusionFilter = OPTDENSE::FUSE_DENSEFILTER; // OPTDENSE::nFuseFilter
 	Point3 translation = Point3::ZERO; // the scene is moved by it before the reconstruction
 };
@@ -886,7 +886,8 @@ static bool SynthDense(const SynthViewArr& views, const IIndexArr& viewIDs, cons
 		return false;
 	const String folder(tmpDir.Path() + "/");
 	const ScopedWorkingFolder workingFolder(folder);
-	#if defined(_USE_CUDA) || defined(_USE_METAL)
+	#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
+	// the device (shared by all GPU backends): the GPU, or the CPU when the test measures the CPU PatchMatch
 	struct DevicesRestore {
 		const String prev;
 		~DevicesRestore() { SEACAVE::CUDA::desiredDeviceIDs = prev; }
@@ -1073,6 +1074,36 @@ static bool SynthSphericalFusionRun(int panoWidth, unsigned numPanos, SynthFaces
 	return true;
 }
 
+// PatchMatch (on the CPU or, for these pinhole views, on the GPU) on the 18 cube faces of views, full
+// resolution, depth-maps only; the accuracy must be at the baseline
+static bool SynthDepthBaselineRun(const SynthViewArr& views, bool gpu)
+{
+	TD_TIMER_START();
+	SynthDenseOptions options;
+	options.gpu = gpu;
+	IIndexArr faceIDs;
+	FOREACH(i, views)
+		if (views[i].face >= 0)
+			faceIDs.push_back(i);
+	DepthEvaluator evaluator;
+	double seconds;
+	if (!SynthEstimateDepth(views, faceIDs, options, evaluator, seconds))
+		return false;
+	VERBOSE("SyntheticDepthBaselineTest: %s PatchMatch on %u cube faces of %dx%d px:\n%s",
+		gpu ? SYNTH_GPU_BACKEND : _T("CPU"), faceIDs.size(), views[faceIDs[0]].camera.width, views[faceIDs[0]].camera.height, evaluator.Print().c_str());
+	// bounds: the measured accuracy less a margin
+	const DepthEvaluator::Stats all(evaluator.GetStats(DepthEvaluator::ALL));
+	const DepthEvaluator::Stats center(evaluator.GetStats(DepthEvaluator::CENTER)), border(evaluator.GetStats(DepthEvaluator::BORDER));
+	if (!(all.completeness > 0.80) || !(all.absRelMedian < 0.004) || !(all.within1 > 0.70) || !(all.within5 > 0.88) ||
+		!(all.normalMedianDeg < 6) || !(center.completeness > 0.95) || !(border.completeness > 0.60)) {
+		VERBOSE("ERROR: SyntheticDepthBaselineTest: depth accuracy below the baseline!");
+		return false;
+	}
+	VERBOSE("SyntheticDepthBaselineTest passed on %s (%s)", gpu ? SYNTH_GPU_BACKEND : _T("CPU"), TD_TIMER_GET_FMT().c_str());
+	return true;
+}
+/*----------------------------------------------------------------*/
+
 bool MVS::SyntheticDepthBaselineTest()
 {
 	TD_TIMER_START();
@@ -1113,29 +1144,25 @@ bool MVS::SyntheticDepthBaselineTest()
 		}
 	}
 
-	// CPU PatchMatch on the 18 faces, full resolution, depth-maps only
-	IIndexArr faceIDs;
-	FOREACH(i, views)
-		if (views[i].face >= 0)
-			faceIDs.push_back(i);
-	DepthEvaluator evaluator;
-	double seconds;
-	if (!SynthEstimateDepth(views, faceIDs, SynthDenseOptions(), evaluator, seconds))
-		return false;
-	VERBOSE("SyntheticDepthBaselineTest: CPU PatchMatch on %u cube faces of %dx%d px:\n%s",
-		faceIDs.size(), views[faceIDs[0]].camera.width, views[faceIDs[0]].camera.height, evaluator.Print().c_str());
-	// bounds: the measured accuracy less a margin
-	const DepthEvaluator::Stats all(evaluator.GetStats(DepthEvaluator::ALL));
-	const DepthEvaluator::Stats center(evaluator.GetStats(DepthEvaluator::CENTER)), border(evaluator.GetStats(DepthEvaluator::BORDER));
-	if (!(all.completeness > 0.80) || !(all.absRelMedian < 0.004) || !(all.within1 > 0.70) || !(all.within5 > 0.88) ||
-		!(all.normalMedianDeg < 6) || !(center.completeness > 0.95) || !(border.completeness > 0.60)) {
-		VERBOSE("ERROR: SyntheticDepthBaselineTest: depth accuracy below the baseline!");
-		return false;
+	return SynthDepthBaselineRun(views, false);
+}
+
+// the pinhole baseline on the OpenCL backend (the CPU run is SyntheticDepthBaselineTest): the GPU PatchMatch
+// must reach the same accuracy bounds; skipped where OpenCL is not built or finds no GPU
+bool MVS::SyntheticDepthBaselineGPUTest(bool forceCPU)
+{
+	#ifdef _USE_OPENCL
+	if (!forceCPU && CL::IsDeviceAvailable()) {
+		SynthConfig config(SynthMiddleConfig(512, 3, true));
+		config.numBrown = 2;
+		SynthViewArr views;
+		SynthGenerate(config, views);
+		return SynthDepthBaselineRun(views, true);
 	}
-	VERBOSE("SyntheticDepthBaselineTest passed (%s)", TD_TIMER_GET_FMT().c_str());
+	#endif
+	VERBOSE("SyntheticDepthBaselineGPUTest skipped: no OpenCL GPU");
 	return true;
 }
-/*----------------------------------------------------------------*/
 
 bool MVS::SyntheticSphericalTest()
 {

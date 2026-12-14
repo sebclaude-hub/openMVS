@@ -183,6 +183,10 @@ bool SyntheticDepthBaselineTest();
 // overall and per band (the seam and the poles against the equator)
 bool SyntheticSphericalTest();
 
+// OpenCL PatchMatch on the cube faces of SyntheticDepthBaselineTest, held to that test's accuracy bounds;
+// skipped without OpenCL or a GPU
+bool SyntheticDepthBaselineGPUTest(bool forceCPU);
+
 // GPU PatchMatch (CUDA, or Metal on Apple) on the panoramas of SyntheticSphericalTest, held to that
 // test's CPU accuracy; skipped without a GPU
 bool SyntheticSphericalGPUTest(bool forceCPU);
