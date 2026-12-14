@@ -238,21 +238,24 @@ void LogNoDevice()
 	VERBOSE("OpenCL: no GPU device found; with Mesa rusticl enable the driver, ex. RUSTICL_ENABLE=radeonsi");
 }
 
-// the device with its context and programs, shared by the PatchMatch instances (the workers) alive at a time:
-// one context, so that every program (N, GEOM) is built once, while each worker owns its queue, its kernel
-// objects (their arguments are per worker) and its buffers
+// the device with its context, shared by the PatchMatch instances (the workers) alive at a time, while each
+// worker owns its queue, its programs and kernel objects and its buffers.
+// Programs are not shared between workers: rusticl shares the compute state of a kernel build (a program) between
+// all queues, each queue has its own radeonsi context with its own scratch buffer, and on GPUs before GFX11
+// (Polaris) radeonsi patches the scratch address into the shader binary. A kernel with scratch (ProcessPixel) used
+// by several queues is then re-uploaded at every switch between them, and si_launch_grid reads the shader buffer
+// outside the lock of that re-upload: a rare SIGSEGV in si_launch_grid (Mesa 26.2, reproducer
+// probe/cl/scratch_race.cpp of the project, Aufgabe 32). With one program per worker each compute state is bound
+// by one queue only and uploaded once; the builds come from the shader cache (~50 ms each).
 struct SharedDevice {
 	cl_device_id device = NULL;
 	cl_context context = NULL;
 	cl_program program = NULL; // without NUM_VIEWS: only ScoreSamples, the check that the kernels build
-	cl_program confidenceProgram = NULL; // ConfidenceCL.cl, built at the first request of any worker
 	bool valid = false;
 	// device limits
 	cl_ulong maxAlloc = 0;
 	size_t maxImageWidth = 0, maxImageHeight = 0, maxImageLayers = 0;
-	// the programs by (NUM_VIEWS, GEOM), built at the first request of any worker
 	std::mutex mutex;
-	std::map<std::pair<int,int>, cl_program> programs;
 	// the row bands (under mutex): by reference width, the largest ratio of the time of the first
 	// half-iteration of a level to that of its InitializeScore seen by any worker
 	std::map<int, double> firstPerInit;
@@ -279,10 +282,6 @@ struct SharedDevice {
 		valid = true;
 	}
 	~SharedDevice() {
-		for (auto& p: programs)
-			clReleaseProgram(p.second);
-		if (confidenceProgram)
-			clReleaseProgram(confidenceProgram);
 		if (program)
 			clReleaseProgram(program);
 		if (context)
@@ -325,13 +324,8 @@ struct SharedDevice {
 		return prog;
 	}
 
-	// the program of the kernels for numViews neighbor views, built at the first request of any worker
-	cl_program GetProgram(int numViews, bool bGeom) {
-		const auto key = std::make_pair(numViews, bGeom ? 1 : 0);
-		Lock l(mutex);
-		const auto it = programs.find(key);
-		if (it != programs.end())
-			return it->second;
+	// a worker's program of the kernels for numViews neighbor views (see above why per worker)
+	cl_program BuildPatchMatchProgram(int numViews, bool bGeom) {
 		TIMER_START();
 		const std::string options = String::FormatString("%s -DNUM_VIEWS=%d -DGEOM=%d", PATCHMATCHCL_BUILD_OPTIONS, numViews, bGeom ? 1 : 0);
 		const cl_program prog = BuildProgram(options, kPatchMatchCL);
@@ -339,18 +333,15 @@ struct SharedDevice {
 			exit(EXIT_FAILURE); // the program without NUM_VIEWS built, so this is a defect of the kernels
 		VERBOSE("OpenCL PatchMatch program for %d views%s built in %.0f ms",
 			numViews, bGeom ? " with geometric consistency" : "", (double)TIMER_GET());
-		return programs.emplace(key, prog).first->second;
+		return prog;
 	}
-	// the program of the confidence kernels, built at the first request of any worker; NULL if it does not build
-	cl_program GetConfidenceProgram() {
-		Lock l(mutex);
-		if (confidenceProgram == NULL) {
-			TIMER_START();
-			confidenceProgram = BuildProgram(PATCHMATCHCL_BUILD_OPTIONS, kConfidenceCL);
-			if (confidenceProgram)
-				VERBOSE("OpenCL confidence program built in %.0f ms", (double)TIMER_GET());
-		}
-		return confidenceProgram;
+	// a worker's program of the confidence kernels; NULL if it does not build
+	cl_program BuildConfidenceProgram() {
+		TIMER_START();
+		const cl_program prog = BuildProgram(PATCHMATCHCL_BUILD_OPTIONS, kConfidenceCL);
+		if (prog)
+			VERBOSE("OpenCL confidence program built in %.0f ms", (double)TIMER_GET());
+		return prog;
 	}
 	typedef std::lock_guard<std::mutex> Lock;
 };
@@ -378,8 +369,9 @@ std::shared_ptr<SharedDevice> AcquireSharedDevice()
 } // namespace
 
 struct CL::PatchMatch::Impl {
-	// the kernels of one program of the shared device, for a number of neighbor views and the geometric consistency
+	// this worker's program and its kernels, for a number of neighbor views and the geometric consistency
 	struct Program {
+		cl_program program = NULL;
 		cl_kernel initializeScore = NULL, processPixel = NULL, filterPlanes = NULL, upscalePlanes = NULL;
 		bool firstLaunch[3] = {true, true, true}; // the first launch of each kernel is timed (lazy compilation)
 		std::map<int, double> bandPixels; // by reference width: pixels of the reference per band
@@ -416,6 +408,8 @@ struct CL::PatchMatch::Impl {
 	// K, Pconf, V and the prior of each reference pixel, the ignore mask of the reference (a bit per pixel),
 	// and the depth and the normal+confidence of one neighbor at a time (at most as large as the largest
 	// reference)
+	cl_program confProgram = NULL;
+	bool confProgramFailed = false; // its build failed: not retried
 	cl_kernel confPrior = NULL, confSweep = NULL, confPosterior = NULL;
 	cl_mem confState = NULL, confKeep = NULL, confNbDepths = NULL, confNbNormalConfs = NULL;
 	size_t confArea = 0; // the pixels these buffers hold
@@ -445,13 +439,18 @@ struct CL::PatchMatch::Impl {
 	}
 	~Impl() {
 		ReleaseBuffers();
-		for (auto& p: programs)
+		for (auto& p: programs) {
 			for (cl_kernel k: {p.second.initializeScore, p.second.processPixel, p.second.filterPlanes, p.second.upscalePlanes})
 				if (k)
 					clReleaseKernel(k);
+			if (p.second.program)
+				clReleaseProgram(p.second.program);
+		}
 		for (cl_kernel k: {confPrior, confSweep, confPosterior})
 			if (k)
 				clReleaseKernel(k);
+		if (confProgram)
+			clReleaseProgram(confProgram);
 		if (queue)
 			clReleaseCommandQueue(queue);
 	}
@@ -462,8 +461,9 @@ struct CL::PatchMatch::Impl {
 		auto it = programs.find(key);
 		if (it != programs.end())
 			return it->second;
-		const cl_program program = shared->GetProgram(numViews, bGeom);
 		Program p;
+		p.program = shared->BuildPatchMatchProgram(numViews, bGeom);
+		const cl_program program = p.program;
 		p.numViews = numViews;
 		cl_int err;
 		p.initializeScore = clCreateKernel(program, "InitializeScore", &err); CL_CHECK(err);
@@ -753,9 +753,14 @@ struct CL::PatchMatch::Impl {
 	bool GetConfidenceKernels() {
 		if (confPrior)
 			return true;
-		const cl_program program = shared->GetConfidenceProgram();
-		if (program == NULL)
+		if (confProgramFailed)
 			return false;
+		confProgram = shared->BuildConfidenceProgram();
+		if (confProgram == NULL) {
+			confProgramFailed = true;
+			return false;
+		}
+		const cl_program program = confProgram;
 		cl_int err;
 		confPrior = clCreateKernel(program, "ConfidencePrior", &err); CL_CHECK(err);
 		confSweep = clCreateKernel(program, "ConfidenceSweep", &err); CL_CHECK(err);
