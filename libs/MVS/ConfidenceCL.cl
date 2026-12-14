@@ -82,8 +82,8 @@ typedef struct {
 typedef struct {
 	float A[9], b[3], Rrel[9], cn[3];
 	int width, height;
-	int hasConf;               // the w of the normal+confidence map holds its confidence (else cN = 1)
-	int hasNormal;             // the xyz of the normal+confidence map hold its normals (else no normal gate)
+	int hasConf;               // its confidences follow its normals in nbNormalsConfs (else cN = 1)
+	int hasNormal;             // nbNormalsConfs starts with its normals, x,y,z per pixel (else no normal gate)
 } ConfNeighbor;
 
 inline float Clamp01(float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : v); }
@@ -238,7 +238,7 @@ bool SampleDepthBilinear(__global const float* depths, const ConfNeighbor* nb, f
 // its neighbor loop): adds to K (x), Pconf (y) and V (z) of the state
 __kernel __attribute__((reqd_work_group_size(8, 8, 1)))
 void ConfidenceSweep(__global const float4* planes, __global const uint* keep, const ConfParams p, const ConfNeighbor nb,
-	__global const float* nbDepths, __global const float4* nbNormalConfs, __global float4* state)
+	__global const float* nbDepths, __global const float* nbNormalsConfs, __global float4* state)
 {
 	const int c = get_global_id(0), r = get_global_id(1);
 	if (c >= p.width || r >= p.height)
@@ -274,7 +274,6 @@ void ConfidenceSweep(__global const float4* planes, __global const uint* keep, c
 		// the point in the reference camera frame, as the CPU sweep forms it (RefPoint)
 		const float X = ((float)c - p.cx)*p.invFx*depthRef, Y = ((float)r - p.cy)*p.invFy*depthRef;
 		const float wR = AngleW(X, Y, depthRef, nb.cn[0], nb.cn[1], nb.cn[2]);
-		const float4 nc = nb.hasConf || nb.hasNormal ? nbNormalConfs[idxN] : (float4)(0.f);
 		float wN = 1.f;
 		if (p.hasNormal && nb.hasNormal) {
 			// the reference normal rotated into the neighbor camera, against the neighbor's own normal
@@ -283,9 +282,10 @@ void ConfidenceSweep(__global const float4* planes, __global const uint* keep, c
 				nb.Rrel[0]*rn.x + nb.Rrel[1]*rn.y + nb.Rrel[2]*rn.z,
 				nb.Rrel[3]*rn.x + nb.Rrel[4]*rn.y + nb.Rrel[5]*rn.z,
 				nb.Rrel[6]*rn.x + nb.Rrel[7]*rn.y + nb.Rrel[8]*rn.z);
-			wN = fmax(0.f, rnN.x*nc.x + rnN.y*nc.y + rnN.z*nc.z);
+			const float3 nN = vload3(idxN, nbNormalsConfs);
+			wN = fmax(0.f, rnN.x*nN.x + rnN.y*nN.y + rnN.z*nN.z);
 		}
-		const float cN = nb.hasConf ? nc.w : 1.f;
+		const float cN = nb.hasConf ? nbNormalsConfs[3*nb.width*nb.height + idxN] : 1.f;
 		const float w = wD*wR*wN*SoftConfW(cN, p.minConfidence, p.epsConf);
 		if (w > 0.05f) {
 			s.x += w;
