@@ -47,6 +47,7 @@
 #ifdef _USE_OPENCL
 
 #include "SceneDensify.h"
+#include "ConfidenceGPU.h"
 
 namespace MVS {
 
@@ -61,8 +62,9 @@ MVS_API bool IsDeviceAvailable();
 MVS_API bool DeviceMemory(size_t& freeMemory, size_t& totalMemory);
 
 // the device memory the buffers of one PatchMatch instance take for depth-maps of at most numImages views
-// of at most layerSize, the references at most refSize (Reserve)
-MVS_API size_t WorkerDeviceMemory(const cv::Size& layerSize, int numImages, const cv::Size& refSize, bool bGeomConsistency);
+// of at most layerSize, the references at most refSize, with the buffers of the confidence recalibration
+// if bConfidence (Reserve)
+MVS_API size_t WorkerDeviceMemory(const cv::Size& layerSize, int numImages, const cv::Size& refSize, bool bGeomConsistency, bool bConfidence);
 
 class MVS_API PatchMatch {
 public:
@@ -89,15 +91,22 @@ public:
 
 	// allocate the device buffers once for the largest depth-map (numImages views of at most layerSize as
 	// the image arrays hold them, the reference at most refSize, the neighbor depth-maps too if
-	// bGeomConsistency); the driver frees released buffers lazily, so buffers re-created per pass or
-	// grown later would stay resident beside the new ones
-	void Reserve(const cv::Size& layerSize, int numImages, const cv::Size& refSize, bool bGeomConsistency);
+	// bGeomConsistency, and those of the confidence recalibration if bConfidence); the driver frees released
+	// buffers lazily, so buffers re-created per pass or grown later would stay resident beside the new ones
+	void Reserve(const cv::Size& layerSize, int numImages, const cv::Size& refSize, bool bGeomConsistency, bool bConfidence);
 
 	// estimates the depth-map of the reference (the first view) as the CUDA backend does (pyramid of
 	// nSubResolutionLevels, InitializeScore, nEstimationIters red-black iterations, FilterPlanes);
 	// returns false, before touching depthData, if this backend cannot estimate it (a spherical view,
 	// images beyond the device limits), so the caller estimates it on the CPU
 	bool EstimateDepthMap(const PlatformArr&, DepthData&);
+
+	// recalibrates the confidence of an estimated depth-map on the device (the epilogue of the last
+	// geometric-consistency iteration, as METAL::PatchMatch::AdjustConfidence) from its depth, normal and
+	// confidence maps and the neighbor maps of the request, with the buffers reserved for it; returns false,
+	// before touching depthData, if this instance cannot (a spherical view, no or too small reserved
+	// buffers, the instance busy with an estimation), so the caller recalibrates it on the CPU
+	bool AdjustConfidence(DepthData&, const ConfAdjustRequest&);
 
 	Params params;
 

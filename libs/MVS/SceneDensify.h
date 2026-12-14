@@ -103,11 +103,13 @@ public:
 	#ifdef _USE_OPENCL
 	// Construct poolSize OpenCL PatchMatch instances sharing the device, each with its device
 	// buffers reserved for depth-maps of at most maxViews views of at most maxLayer (references of
-	// at most maxRef); returns false
+	// at most maxRef), and those of the confidence recalibration if bConfidence; returns false
 	// if no OpenCL GPU device can build the kernels (caller falls back to CPU).
-	bool AllocateCLPool(unsigned poolSize, const cv::Size& maxLayer, IIndex maxViews, const cv::Size& maxRef);
+	bool AllocateCLPool(unsigned poolSize, const cv::Size& maxLayer, IIndex maxViews, const cv::Size& maxRef, bool bConfidence);
 	// Re-init each instance for the geometric-consistency phase (bump epoch).
 	void ReinitCLPoolForGeom();
+	// the instance of the pool claimed by the calling thread (a slot per thread and epoch)
+	MVS::CL::PatchMatch& GetCLWorker();
 	#endif // _USE_OPENCL
 
 	bool RemoveSmallSegments(DepthData& depthData);
@@ -133,11 +135,11 @@ public:
 	// above indexes into. Writes depthDataRef.confMap directly (no confMapAdjusted deferred swap: see
 	// the .cpp comment for why the standalone phase's race does not apply here).
 	bool AdjustConfidence(DepthData& depthDataRef);
-	// whether the GPU estimating the depth-maps (CUDA or Metal) also recalibrates their confidence:
+	// whether the GPU estimating the depth-maps (CUDA, Metal or OpenCL) also recalibrates their confidence:
 	// a GPU PatchMatch pool exists and bEstimateConfidenceGPU is set
 	bool HasGPUConfidence() const;
 	// GPU counterpart of AdjustConfidence(DepthData&) -- same neighbor build, the prior +
-	// confirmation sweep run on the estimating GPU (ConfidenceCUDA.cu or ConfidenceMetal.metal);
+	// confirmation sweep run on the estimating GPU (ConfidenceCUDA.cu, ConfidenceMetal.metal or ConfidenceCL.cl);
 	// requires HasGPUConfidence(). Returns false on any GPU error (CPU fallback).
 	bool AdjustConfidenceGPU(DepthData& depthDataRef);
 	void MergeDepthMaps(PointCloud& pointcloud, bool bEstimateColor, bool bEstimateNormal);

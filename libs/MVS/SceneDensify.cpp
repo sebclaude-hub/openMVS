@@ -297,7 +297,7 @@ void DepthMapsData::ReinitMetalPoolForGeom()
 #endif // _USE_METAL
 
 #ifdef _USE_OPENCL
-bool DepthMapsData::AllocateCLPool(unsigned poolSize, const cv::Size& maxLayer, IIndex maxViews, const cv::Size& maxRef)
+bool DepthMapsData::AllocateCLPool(unsigned poolSize, const cv::Size& maxLayer, IIndex maxViews, const cv::Size& maxRef, bool bConfidence)
 {
 	ASSERT(pmCLPool.empty());
 	if (poolSize == 0)
@@ -318,13 +318,13 @@ bool DepthMapsData::AllocateCLPool(unsigned poolSize, const cv::Size& maxLayer, 
 	}
 	// the device buffers of the largest depth-map, allocated once for all the passes
 	if (maxViews > 1)
-		VERBOSE("OpenCL PatchMatch: device buffers reserved for %u views of up to %dx%d, references up to %dx%d (%.0f MiB per worker)",
-			maxViews, maxLayer.width, maxLayer.height, maxRef.width, maxRef.height,
-			(double)MVS::CL::WorkerDeviceMemory(maxLayer, (int)maxViews, maxRef, OPTDENSE::nEstimationGeometricIters > 0)/(1024*1024));
+		VERBOSE("OpenCL PatchMatch: device buffers reserved for %u views of up to %dx%d, references up to %dx%d%s (%.0f MiB per worker)",
+			maxViews, maxLayer.width, maxLayer.height, maxRef.width, maxRef.height, bConfidence ? ", with the confidence recalibration" : "",
+			(double)MVS::CL::WorkerDeviceMemory(maxLayer, (int)maxViews, maxRef, OPTDENSE::nEstimationGeometricIters > 0, bConfidence)/(1024*1024));
 	for (auto& pm : pmCLPool) {
 		pm->Init(false);
 		if (maxViews > 1)
-			pm->Reserve(maxLayer, (int)maxViews, maxRef, OPTDENSE::nEstimationGeometricIters > 0);
+			pm->Reserve(maxLayer, (int)maxViews, maxRef, OPTDENSE::nEstimationGeometricIters > 0, bConfidence);
 	}
 	pmCLNextIdx = (Thread::safe_t)-1;
 	return true;
@@ -338,6 +338,19 @@ void DepthMapsData::ReinitCLPoolForGeom()
 	}
 	pmCLNextIdx = (Thread::safe_t)-1;
 	Thread::safeInc(pmCLEpoch);
+}
+
+MVS::CL::PatchMatch& DepthMapsData::GetCLWorker()
+{
+	ASSERT(!pmCLPool.empty());
+	// claim a pool slot as for CUDA (EstimateDepthMap)
+	static thread_local int s_slotCL = -1;
+	static thread_local Thread::safe_t s_epochCL = (Thread::safe_t)-1;
+	if (!ISINSIDE(s_slotCL, 0, (int)pmCLPool.size()) || s_epochCL != pmCLEpoch) {
+		s_slotCL = (int)(Thread::safeInc(pmCLNextIdx) % (Thread::safe_t)pmCLPool.size());
+		s_epochCL = pmCLEpoch;
+	}
+	return *pmCLPool[s_slotCL];
 }
 #endif // _USE_OPENCL
 /*----------------------------------------------------------------*/
@@ -829,6 +842,10 @@ bool DepthMapsData::HasGPUConfidence() const
 	if (!pmMetalPool.empty())
 		return true;
 	#endif
+	#ifdef _USE_OPENCL
+	if (!pmCLPool.empty())
+		return true;
+	#endif
 	return false;
 }
 
@@ -890,16 +907,10 @@ bool DepthMapsData::EstimateDepthMap(IIndex idxImage, int nGeometricIter)
 
 	#ifdef _USE_OPENCL
 	if (!pmCLPool.empty()) {
-		// claim a pool slot as for CUDA above; the OpenCL backend has no fused confidence yet, and
-		// a depth-map it cannot estimate (spherical views, images beyond the device limits) falls
+		// the OpenCL backend has no fused confidence yet (the epilogue recalibrates it), and a
+		// depth-map it cannot estimate (spherical views, images beyond the device limits) falls
 		// through to the CPU
-		static thread_local int s_slotCL = -1;
-		static thread_local Thread::safe_t s_epochCL = (Thread::safe_t)-1;
-		if (!ISINSIDE(s_slotCL, 0, (int)pmCLPool.size()) || s_epochCL != pmCLEpoch) {
-			s_slotCL = (int)(Thread::safeInc(pmCLNextIdx) % (Thread::safe_t)pmCLPool.size());
-			s_epochCL = pmCLEpoch;
-		}
-		if (pmCLPool[s_slotCL]->EstimateDepthMap(scene.platforms, arrDepthData[idxImage]))
+		if (GetCLWorker().EstimateDepthMap(scene.platforms, arrDepthData[idxImage]))
 			return true;
 		// the CPU estimation of such a depth-map uses all the threads itself: the pool workers falling
 		// back to it take turns (several at once under a pool of 4 workers ran for minutes instead of
@@ -1683,7 +1694,7 @@ bool DepthMapsData::AdjustConfidence(DepthData& depthDataRef)
 } // AdjustConfidence (integrated)
 /*----------------------------------------------------------------*/
 
-#if defined(_USE_CUDA) || defined(_USE_METAL)
+#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
 // Build the per-neighbor fused projection transforms + host map pointers consumed by the GPU
 // confidence launchers, from this reference's private depthDataRef.images[] (the raw
 // previous-iteration snapshots loaded by InitViews' loadDepthMaps==2 -- the raw-neighbor-conf
@@ -1737,7 +1748,7 @@ static bool MakeConfAdjustRequest(const DepthData& depthDataRef, ConfAdjustReque
 	request.params = MakeConfRefineParams();
 	return true;
 }
-#endif // _USE_CUDA || _USE_METAL
+#endif // _USE_CUDA || _USE_METAL || _USE_OPENCL
 
 // GPU counterpart of the integrated AdjustConfidence(DepthData&) above -- the SAME neighbor
 // build (this reference's private depthDataRef.images[] loaded by InitViews' loadDepthMaps==2), but
@@ -1754,7 +1765,7 @@ bool DepthMapsData::AdjustConfidenceGPU(DepthData& depthDataRef)
 {
 	ASSERT(HasGPUConfidence());
 	ASSERT(depthDataRef.IsValid() && !depthDataRef.IsEmpty());
-	#if defined(_USE_CUDA) || defined(_USE_METAL)
+	#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
 	const DepthMap& depthMapRef = depthDataRef.depthMap;
 	const NormalMap& normalMapRef = depthDataRef.normalMap;
 	const ConfidenceMap& confMapRef = depthDataRef.confMap;
@@ -1790,7 +1801,13 @@ bool DepthMapsData::AdjustConfidenceGPU(DepthData& depthDataRef)
 	if (!pmMetalPool.empty())
 		return pmMetalPool.front()->AdjustConfidence(depthDataRef, request);
 	#endif
-	#endif // _USE_CUDA || _USE_METAL
+	#ifdef _USE_OPENCL
+	// the instance of this thread, with the buffers reserved for it (pinhole cameras only: false for a
+	// spherical one, as for an instance busy with an estimation)
+	if (!pmCLPool.empty())
+		return GetCLWorker().AdjustConfidence(depthDataRef, request);
+	#endif
+	#endif // _USE_CUDA || _USE_METAL || _USE_OPENCL
 	return false;
 } // AdjustConfidenceGPU
 /*----------------------------------------------------------------*/
@@ -3181,6 +3198,15 @@ static void MaxPinholeDepthMapViews(const ImageArr& sceneImages, const IIndexArr
 	maxLayer.width = MAXF(maxLayer.width, maxRef.width);
 	maxLayer.height = MAXF(maxLayer.height, maxRef.height);
 }
+
+// whether the OpenCL workers are to recalibrate the confidence (their buffers then include those of
+// ConfidenceCL.cl): it is enabled, or left to AUTO, which a GPU pool resolves to enabled when geometric
+// iterations run (the pool exists only when a fusion follows), and not forced onto the CPU
+static bool CLConfidencePlanned()
+{
+	return OPTDENSE::bEstimateConfidenceGPU && OPTDENSE::nEstimationGeometricIters > 0 &&
+		(OPTDENSE::nOptimize & (OPTDENSE::ADJUST_CONFIDENCE_AUTO|OPTDENSE::ADJUST_CONFIDENCE)) != 0;
+}
 #endif // _USE_OPENCL
 
 // number of depth-map estimation workers that fit in the memory left after the
@@ -3261,7 +3287,7 @@ unsigned DenseWorkerPoolSize(unsigned requested, unsigned maxWorkers,
 	IIndex maxViews;
 	MaxPinholeDepthMapViews(sceneImages, images, arrDepthData, maxLayer, maxRef, maxViews);
 	if (maxViews > 1 && CL::DeviceMemory(freeDevice, totalDevice)) {
-		const size_t deviceWorker(CL::WorkerDeviceMemory(maxLayer, (int)maxViews, maxRef, OPTDENSE::nEstimationGeometricIters > 0));
+		const size_t deviceWorker(CL::WorkerDeviceMemory(maxLayer, (int)maxViews, maxRef, OPTDENSE::nEstimationGeometricIters > 0, CLConfidencePlanned()));
 		const size_t deviceShared(totalDevice / 20 + ((size_t)64 << 20));
 		const size_t deviceBudget(freeDevice > deviceShared ? freeDevice - deviceShared : 0);
 		const unsigned deviceWorkers(MAXF((unsigned)(deviceBudget / deviceWorker), 1u));
@@ -3528,7 +3554,7 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 		cv::Size maxLayer, maxRef;
 		IIndex maxViews;
 		MaxPinholeDepthMapViews(images, data.images, data.depthMaps.arrDepthData, maxLayer, maxRef, maxViews);
-		const bool bAllocatedPool = data.depthMaps.AllocateCLPool(poolSize, maxLayer, maxViews, maxRef);
+		const bool bAllocatedPool = data.depthMaps.AllocateCLPool(poolSize, maxLayer, maxViews, maxRef, CLConfidencePlanned());
 		if (!bAllocatedPool)
 			VERBOSE("WARNING: no usable OpenCL device; using CPU depth-map estimation");
 		#else
@@ -3554,7 +3580,7 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 
 	// resolve the ADJUST_CONFIDENCE_AUTO default now that the estimation backend is known: the
 	// confidence recalibration is enabled by default only when it is nearly free, i.e. when a GPU
-	// (CUDA or Metal) estimates the depth-maps and the sweep runs fused into the last geometric-
+	// (CUDA, Metal or OpenCL) estimates the depth-maps and the sweep runs fused into the last geometric-
 	// consistency iteration off the already-resident device buffers. Anywhere else (CPU estimation,
 	// GPU build without a usable device, geometric iterations disabled, or bEstimateConfidenceGPU forced off)
 	// it would cost a separate full-resolution sweep, so the default is OFF and the user opts in with

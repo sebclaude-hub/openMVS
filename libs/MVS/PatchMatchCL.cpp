@@ -41,6 +41,7 @@
 #include <CL/cl_ext.h> // cl_khr_pci_bus_info
 
 #include "PatchMatchCL_cl.h" // kPatchMatchCL: the embedded PatchMatchCL.cl
+#include "ConfidenceCL_cl.h" // kConfidenceCL: the embedded ConfidenceCL.cl
 
 #include <deque>
 #include <fstream>
@@ -125,6 +126,27 @@ struct ClParams {
 	float fThresholdKeepCost;
 };
 static_assert(sizeof(ClParams) == 20, "layout of the Params of PatchMatchCL.cl");
+
+// the kernels' ConfParams (ConfidenceCL.cl), passed by value
+struct ClConfParams {
+	float fx, fy, cx, cy;
+	float invFx, invFy;
+	int32_t width, height;
+	int32_t hasNormal, confFromCost;
+	float s, tau, kPrior, w0, confFloor;
+	float minConfidence, thDepth;
+	float lambdaViol, violMargin;
+	float epsConf;
+};
+static_assert(sizeof(ClConfParams) == 80, "layout of the ConfParams of ConfidenceCL.cl");
+
+// the kernels' ConfNeighbor (ConfidenceCL.cl), passed by value
+struct ClConfNeighbor {
+	float A[9], b[3], Rrel[9], cn[3];
+	int32_t width, height;
+	int32_t hasConf, hasNormal;
+};
+static_assert(sizeof(ClConfNeighbor) == 112, "layout of the ConfNeighbor of ConfidenceCL.cl");
 
 String DeviceInfoString(cl_device_id device, cl_device_info param)
 {
@@ -220,6 +242,7 @@ struct SharedDevice {
 	cl_device_id device = NULL;
 	cl_context context = NULL;
 	cl_program program = NULL; // without NUM_VIEWS: only ScoreSamples, the check that the kernels build
+	cl_program confidenceProgram = NULL; // ConfidenceCL.cl, built at the first request of any worker
 	bool valid = false;
 	// device limits
 	cl_ulong maxAlloc = 0;
@@ -247,7 +270,7 @@ struct SharedDevice {
 			VERBOSE("error: the OpenCL device has no image support");
 			return;
 		}
-		program = BuildProgram(PATCHMATCHCL_BUILD_OPTIONS);
+		program = BuildProgram(PATCHMATCHCL_BUILD_OPTIONS, kPatchMatchCL);
 		if (program == NULL)
 			return;
 		valid = true;
@@ -255,14 +278,16 @@ struct SharedDevice {
 	~SharedDevice() {
 		for (auto& p: programs)
 			clReleaseProgram(p.second);
+		if (confidenceProgram)
+			clReleaseProgram(confidenceProgram);
 		if (program)
 			clReleaseProgram(program);
 		if (context)
 			clReleaseContext(context);
 	}
 
-	// build the embedded kernels with the given options; the build log is reported on failure
-	cl_program BuildProgram(std::string options) {
+	// build embedded kernels (src) with the given options; the build log is reported on failure
+	cl_program BuildProgram(std::string options, const char* src) {
 		TIMER_START();
 		// for measurements only: extra build options of the kernels (ex. -DHW_FILTER=0, see PatchMatchCL.cl)
 		if (const char* const extra = getenv("OPENMVS_OPENCL_BUILD_OPTIONS")) {
@@ -271,7 +296,6 @@ struct SharedDevice {
 			if (program == NULL)
 				VERBOSE("OpenCL: extra kernel build options '%s' set by OPENMVS_OPENCL_BUILD_OPTIONS", extra);
 		}
-		const char* src = kPatchMatchCL;
 		cl_int err;
 		cl_program prog = clCreateProgramWithSource(context, 1, &src, NULL, &err);
 		if (err != CL_SUCCESS) {
@@ -285,7 +309,7 @@ struct SharedDevice {
 			std::string log(len, '\0');
 			if (len)
 				clGetProgramBuildInfo(prog, device, CL_PROGRAM_BUILD_LOG, len, &log[0], NULL);
-			VERBOSE("error: the OpenCL PatchMatch kernels do not build (%d, options '%s'):\n%s", err, options.c_str(), log.c_str());
+			VERBOSE("error: the OpenCL %s kernels do not build (%d, options '%s'):\n%s", src == kConfidenceCL ? "confidence" : "PatchMatch", err, options.c_str(), log.c_str());
 			clReleaseProgram(prog);
 			return NULL;
 		}
@@ -307,12 +331,23 @@ struct SharedDevice {
 			return it->second;
 		TIMER_START();
 		const std::string options = String::FormatString("%s -DNUM_VIEWS=%d -DGEOM=%d", PATCHMATCHCL_BUILD_OPTIONS, numViews, bGeom ? 1 : 0);
-		const cl_program prog = BuildProgram(options);
+		const cl_program prog = BuildProgram(options, kPatchMatchCL);
 		if (prog == NULL)
 			exit(EXIT_FAILURE); // the program without NUM_VIEWS built, so this is a defect of the kernels
 		VERBOSE("OpenCL PatchMatch program for %d views%s built in %.0f ms",
 			numViews, bGeom ? " with geometric consistency" : "", (double)TIMER_GET());
 		return programs.emplace(key, prog).first->second;
+	}
+	// the program of the confidence kernels, built at the first request of any worker; NULL if it does not build
+	cl_program GetConfidenceProgram() {
+		Lock l(mutex);
+		if (confidenceProgram == NULL) {
+			TIMER_START();
+			confidenceProgram = BuildProgram(PATCHMATCHCL_BUILD_OPTIONS, kConfidenceCL);
+			if (confidenceProgram)
+				VERBOSE("OpenCL confidence program built in %.0f ms", (double)TIMER_GET());
+		}
+		return confidenceProgram;
 	}
 	typedef std::lock_guard<std::mutex> Lock;
 };
@@ -374,6 +409,17 @@ struct CL::PatchMatch::Impl {
 	size_t indexMapsSize = 0; // the indices it holds
 	std::vector<cl_float4> hostPlanes;
 	bool reserved = false; // Reserve() was called: growing beyond it is reported
+	// the confidence recalibration (ConfidenceCL.cl): its kernels, and its buffers reserved with the others:
+	// K, Pconf, V and the prior of each reference pixel, and the depth and the normal+confidence of one
+	// neighbor at a time (at most as large as the largest reference)
+	cl_kernel confPrior = NULL, confSweep = NULL, confPosterior = NULL;
+	cl_mem confState = NULL, confNbDepths = NULL, confNbNormalConfs = NULL;
+	size_t confArea = 0; // the pixels these buffers hold
+	std::vector<cl_float4> hostNbNormalConfs;
+	double longestConfKernelMs = 0; // since the last Release()
+	unsigned numConfMaps = 0;
+	// held by an estimation; the recalibration only runs on an idle instance
+	std::mutex busy;
 
 	// the row bands
 	double longestBandMs = 0; // since the last Release()
@@ -399,6 +445,9 @@ struct CL::PatchMatch::Impl {
 			for (cl_kernel k: {p.second.initializeScore, p.second.processPixel, p.second.filterPlanes, p.second.upscalePlanes})
 				if (k)
 					clReleaseKernel(k);
+		for (cl_kernel k: {confPrior, confSweep, confPosterior})
+			if (k)
+				clReleaseKernel(k);
 		if (queue)
 			clReleaseCommandQueue(queue);
 	}
@@ -421,16 +470,18 @@ struct CL::PatchMatch::Impl {
 	}
 
 	void ReleaseBuffers() {
-		for (cl_mem* m: {&images, &depths, &views, &kernelParams, &planes, &costs, &randStates, &selectedViews, &lowDepths, &indexMaps}) {
+		for (cl_mem* m: {&images, &depths, &views, &kernelParams, &planes, &costs, &randStates, &selectedViews, &lowDepths, &indexMaps,
+				&confState, &confNbDepths, &confNbNormalConfs}) {
 			if (*m)
 				clReleaseMemObject(*m);
 			*m = NULL;
 		}
 		imagesW = imagesH = imagesLayers = 0;
 		depthsW = depthsH = depthsLayers = 0;
-		area = costsBytes = 0;
+		area = costsBytes = confArea = 0;
 		indexMapsSize = 0;
 		hostPlanes = std::vector<cl_float4>();
+		hostNbNormalConfs = std::vector<cl_float4>();
 	}
 
 	cl_mem CreateImageArray(int width, int height, int layers) {
@@ -468,7 +519,7 @@ struct CL::PatchMatch::Impl {
 	// grow the device buffers to hold the views of a level: every layer as large as the largest view,
 	// the per-pixel buffers as large as the reference; growing beyond what Reserve() set is reported,
 	// because the replaced buffers stay resident for a while (the driver frees them lazily)
-	void Reserve(int layerW, int layerH, int numImages, bool bGeom, const cv::Size& sizeRef) {
+	void Reserve(int layerW, int layerH, int numImages, bool bGeom, const cv::Size& sizeRef, bool bConfidence = false) {
 		bool bGrown = false;
 		if (images == NULL || layerW > imagesW || layerH > imagesH || numImages > imagesLayers) {
 			if (images) {
@@ -509,6 +560,18 @@ struct CL::PatchMatch::Impl {
 			selectedViews = CreateBuffer(CL_MEM_READ_WRITE, sizeof(uint32_t) * area);
 			lowDepths = CreateBuffer(CL_MEM_READ_WRITE, sizeof(float) * area); // UpscalePlanes writes it
 			hostPlanes.resize(area);
+		}
+		if (bConfidence && areaRef > confArea) {
+			for (cl_mem* m: {&confState, &confNbDepths, &confNbNormalConfs})
+				if (*m) {
+					clReleaseMemObject(*m);
+					bGrown = true;
+				}
+			confArea = areaRef;
+			confState = CreateBuffer(CL_MEM_READ_WRITE, sizeof(cl_float4) * confArea);
+			confNbDepths = CreateBuffer(CL_MEM_READ_ONLY, sizeof(float) * confArea);
+			confNbNormalConfs = CreateBuffer(CL_MEM_READ_ONLY, sizeof(cl_float4) * confArea);
+			hostNbNormalConfs.resize(confArea);
 		}
 		if (bGrown && reserved)
 			VERBOSE("warning: OpenCL PatchMatch: device buffers grown beyond the reserved size (%dx%d, %d images, reference %dx%d)",
@@ -680,6 +743,110 @@ struct CL::PatchMatch::Impl {
 			RunBands(prog.filterPlanes, 5, (size_t)width, width, height, bandPixels, prog.firstLaunch[2], "FilterPlanes");
 		}
 	}
+
+	// the confidence kernels of this worker, created at the first use; false if their program does not build
+	bool GetConfidenceKernels() {
+		if (confPrior)
+			return true;
+		const cl_program program = shared->GetConfidenceProgram();
+		if (program == NULL)
+			return false;
+		cl_int err;
+		confPrior = clCreateKernel(program, "ConfidencePrior", &err); CL_CHECK(err);
+		confSweep = clCreateKernel(program, "ConfidenceSweep", &err); CL_CHECK(err);
+		confPosterior = clCreateKernel(program, "ConfidencePosterior", &err); CL_CHECK(err);
+		return true;
+	}
+
+	// whether the reserved buffers hold the confidence recalibration of a reference of the given size and
+	// the neighbors of the request, all of them pinhole cameras
+	bool FitsConfidence(const cv::Size& size, const ConfAdjustRequest& request) const {
+		if (request.spherical || confState == NULL || (size_t)size.area() > MINF(area, confArea))
+			return false;
+		for (const ConfNeighborHost& nb: request.neighbors)
+			if (nb.spherical || (size_t)nb.width * (size_t)nb.height > confArea)
+				return false;
+		return true;
+	}
+
+	// the confidence recalibration (ConfidenceCL.cl) of a reference of the given size whose planes (normal,
+	// depth) are in planes and whose confidence (the ZNCC cost if confFromCost) is in costs: the prior, a sweep
+	// per neighbor in the order of the request, the posterior over costs, read back into confOut; returns the
+	// time of the kernels and of the longest one in ms
+	std::pair<double,double> RunConfidence(int width, int height, bool hasNormal, bool confFromCost, const ConfAdjustRequest& request, float* confOut) {
+		ASSERT(confPrior && FitsConfidence(cv::Size(width, height), request));
+		const ConfRefine::Params& rp = request.params;
+		ClConfParams p;
+		p.fx = request.fx; p.fy = request.fy; p.cx = request.cx; p.cy = request.cy;
+		p.invFx = 1.f/request.fx; p.invFy = 1.f/request.fy; // as the CPU sweep rounds them
+		p.width = width; p.height = height;
+		p.hasNormal = hasNormal ? 1 : 0;
+		p.confFromCost = confFromCost ? 1 : 0;
+		p.s = rp.s; p.tau = rp.tau; p.kPrior = rp.kPrior; p.w0 = rp.w0; p.confFloor = rp.confFloor;
+		p.minConfidence = rp.minConfidence; p.thDepth = rp.thDepth;
+		p.lambdaViol = rp.lambdaViol; p.violMargin = rp.violMargin;
+		p.epsConf = rp.epsConf;
+		const size_t local[2] = {PATCHMATCHCL_GROUP_X, PATCHMATCHCL_GROUP_Y};
+		const size_t global[2] = {(size_t)(width + PATCHMATCHCL_GROUP_X - 1) / PATCHMATCHCL_GROUP_X * PATCHMATCHCL_GROUP_X,
+			(size_t)(height + PATCHMATCHCL_GROUP_Y - 1) / PATCHMATCHCL_GROUP_Y * PATCHMATCHCL_GROUP_Y};
+		std::vector<cl_event> events;
+		events.reserve(request.neighbors.size() + 2);
+		const auto Launch = [&](cl_kernel kernel) {
+			cl_event ev;
+			CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 2, NULL, global, local, 0, NULL, &ev));
+			CL_CHECK(clFlush(queue));
+			events.push_back(ev);
+		};
+		CL_CHECK(clSetKernelArg(confPrior, 0, sizeof(cl_mem), &planes));
+		CL_CHECK(clSetKernelArg(confPrior, 1, sizeof(ClConfParams), &p));
+		CL_CHECK(clSetKernelArg(confPrior, 2, sizeof(cl_mem), &confState));
+		Launch(confPrior);
+		CL_CHECK(clSetKernelArg(confSweep, 0, sizeof(cl_mem), &planes));
+		CL_CHECK(clSetKernelArg(confSweep, 1, sizeof(ClConfParams), &p));
+		CL_CHECK(clSetKernelArg(confSweep, 3, sizeof(cl_mem), &confNbDepths));
+		CL_CHECK(clSetKernelArg(confSweep, 4, sizeof(cl_mem), &confNbNormalConfs));
+		CL_CHECK(clSetKernelArg(confSweep, 5, sizeof(cl_mem), &confState));
+		for (const ConfNeighborHost& nb: request.neighbors) {
+			ClConfNeighbor n;
+			for (int i = 0; i < 9; ++i) { n.A[i] = nb.A[i]; n.Rrel[i] = nb.Rrel[i]; }
+			for (int i = 0; i < 3; ++i) { n.b[i] = nb.b[i]; n.cn[i] = nb.cn[i]; }
+			n.width = nb.width; n.height = nb.height;
+			n.hasConf = nb.conf != NULL ? 1 : 0;
+			n.hasNormal = nb.normal != NULL ? 1 : 0;
+			const size_t nbArea = (size_t)nb.width * (size_t)nb.height;
+			// the writes are blocking: the source and the staging buffer are reused, and the in-order queue
+			// runs them after the sweep of the previous neighbor
+			CL_CHECK(clEnqueueWriteBuffer(queue, confNbDepths, CL_TRUE, 0, sizeof(float) * nbArea, nb.depth, 0, NULL, NULL));
+			if (n.hasConf || n.hasNormal) {
+				cl_float4* const nc = hostNbNormalConfs.data();
+				for (size_t i = 0; i < nbArea; ++i) {
+					cl_float4& v = nc[i];
+					v.s[0] = n.hasNormal ? nb.normal[i*3+0] : 0.f;
+					v.s[1] = n.hasNormal ? nb.normal[i*3+1] : 0.f;
+					v.s[2] = n.hasNormal ? nb.normal[i*3+2] : 0.f;
+					v.s[3] = n.hasConf ? nb.conf[i] : 1.f;
+				}
+				CL_CHECK(clEnqueueWriteBuffer(queue, confNbNormalConfs, CL_TRUE, 0, sizeof(cl_float4) * nbArea, nc, 0, NULL, NULL));
+			}
+			CL_CHECK(clSetKernelArg(confSweep, 2, sizeof(ClConfNeighbor), &n));
+			Launch(confSweep);
+		}
+		CL_CHECK(clSetKernelArg(confPosterior, 0, sizeof(cl_mem), &planes));
+		CL_CHECK(clSetKernelArg(confPosterior, 1, sizeof(ClConfParams), &p));
+		CL_CHECK(clSetKernelArg(confPosterior, 2, sizeof(cl_mem), &confState));
+		CL_CHECK(clSetKernelArg(confPosterior, 3, sizeof(cl_mem), &costs));
+		Launch(confPosterior);
+		CL_CHECK(clEnqueueReadBuffer(queue, costs, CL_TRUE, 0, sizeof(float) * (size_t)width * (size_t)height, confOut, 0, NULL, NULL));
+		double totalMs = 0, longestMs = 0;
+		for (cl_event ev: events) {
+			const double ms = EventMs(ev);
+			totalMs += ms;
+			longestMs = MAXF(longestMs, ms);
+			CL_CHECK(clReleaseEvent(ev));
+		}
+		longestConfKernelMs = MAXF(longestConfKernelMs, longestMs);
+		return std::make_pair(totalMs, longestMs);
+	}
 };
 
 
@@ -718,15 +885,18 @@ bool CL::DeviceMemory(size_t& freeMemory, size_t& totalMemory)
 	return true;
 }
 
-size_t CL::WorkerDeviceMemory(const cv::Size& layerSize, int numImages, const cv::Size& refSize, bool bGeomConsistency)
+size_t CL::WorkerDeviceMemory(const cv::Size& layerSize, int numImages, const cv::Size& refSize, bool bGeomConsistency, bool bConfidence)
 {
 	ASSERT(layerSize.area() > 0 && refSize.area() > 0 && numImages > 1);
 	// the image arrays occupy ~6% more than their texels on radeonsi/Polaris (tiling; measured 1.06 at 2560x1704
 	// and 3000x2000): an eighth is reserved; per pixel of the reference the planes (float4), costs, RNG states,
 	// selected views and the low-resolution depths
 	const size_t layers = (size_t)numImages + (bGeomConsistency ? (size_t)numImages - 1 : 0);
+	// the confidence recalibration adds the state (float4) and a neighbor's depth and normal+confidence (float,
+	// float4) per pixel of the reference, and a bit of the ignore mask
 	return (size_t)layerSize.area() * layers * sizeof(float) * 9 / 8 +
-		(size_t)refSize.area() * (sizeof(cl_float4) + 4 * sizeof(float));
+		(size_t)refSize.area() * (sizeof(cl_float4) + 4 * sizeof(float)) +
+		(bConfidence ? (size_t)refSize.area() * (2 * sizeof(cl_float4) + sizeof(float)) + (size_t)refSize.area() / 8 : 0);
 }
 
 CL::PatchMatch::PatchMatch()
@@ -757,12 +927,12 @@ void CL::PatchMatch::Init(bool bGeomConsistency)
 	}
 }
 
-void CL::PatchMatch::Reserve(const cv::Size& layerSize, int numImages, const cv::Size& refSize, bool bGeomConsistency)
+void CL::PatchMatch::Reserve(const cv::Size& layerSize, int numImages, const cv::Size& refSize, bool bGeomConsistency, bool bConfidence)
 {
 	ASSERT(impl->valid && layerSize.area() > 0 && refSize.area() > 0 && numImages > 1);
 	if (!impl->FitsImageArray(layerSize.width, layerSize.height, numImages) || !impl->FitsReference(refSize))
 		return; // such depth-maps go to the CPU (EstimateDepthMap)
-	impl->Reserve(layerSize.width, layerSize.height, numImages, bGeomConsistency, refSize);
+	impl->Reserve(layerSize.width, layerSize.height, numImages, bGeomConsistency, refSize, bConfidence);
 	impl->reserved = true;
 }
 
@@ -771,8 +941,12 @@ void CL::PatchMatch::Release()
 	if (impl->numDepthMaps)
 		VERBOSE("OpenCL PatchMatch: %u depth-maps%s, longest band %.0f ms (target %.0f ms)", impl->numDepthMaps,
 			params.bGeomConsistency ? " with geometric consistency" : "", impl->longestBandMs, PATCHMATCHCL_BAND_TARGET_MS);
+	if (impl->numConfMaps)
+		VERBOSE("OpenCL PatchMatch: %u confidence-maps recalibrated, longest kernel %.1f ms", impl->numConfMaps, impl->longestConfKernelMs);
 	impl->numDepthMaps = 0;
 	impl->longestBandMs = 0;
+	impl->numConfMaps = 0;
+	impl->longestConfKernelMs = 0;
 }
 
 // the flow of MVS::CUDA::PatchMatch::EstimateDepthMap (PatchMatchCUDA.cpp) for pinhole views
@@ -800,6 +974,8 @@ bool CL::PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& d
 			numImages, layerW, layerH, depthData.GetView().GetID());
 		return false;
 	}
+	// the confidence recalibration (AdjustConfidence) does not run on this instance meanwhile
+	const std::lock_guard<std::mutex> busy(impl->busy);
 	impl->longestBandMsDepthMap = 0;
 
 	// multi-resolution
@@ -1035,6 +1211,51 @@ bool CL::PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& d
 		String::FormatString("estimated using %2u images", depthData.images.size()-1).c_str() :
 		String::FormatString("with image %3u estimated", depthData.images[1].GetID()).c_str(),
 		depthData.depthMap.cols, depthData.depthMap.rows, impl->longestBandMsDepthMap, TD_TIMER_GET_FMT().c_str());
+	return true;
+}
+/*----------------------------------------------------------------*/
+
+// the recalibration of METAL::PatchMatch::AdjustConfidence (the epilogue of SceneDensify) with the kernels of
+// ConfidenceCL.cl: the reference maps are uploaded into the planes and costs buffers of this instance
+bool CL::PatchMatch::AdjustConfidence(DepthData& depthData, const ConfAdjustRequest& request)
+{
+	TD_TIMER_STARTD();
+	ASSERT(impl->valid);
+	const DepthMap& depthMap = depthData.depthMap;
+	const NormalMap& normalMap = depthData.normalMap;
+	ConfidenceMap& confMap = depthData.confMap;
+	ASSERT(request.spherical == depthData.GetView().IsSpherical());
+	if (depthMap.empty() || confMap.size() != depthMap.size() || !confMap.isContinuous() ||
+		(!normalMap.empty() && normalMap.size() != depthMap.size()) ||
+		!impl->FitsConfidence(depthMap.size(), request))
+		return false;
+	// an instance busy with an estimation (more threads than instances) is not waited for
+	const std::unique_lock<std::mutex> busy(impl->busy, std::try_to_lock);
+	if (!busy.owns_lock() || !impl->GetConfidenceKernels())
+		return false;
+	const int width(depthMap.cols), height(depthMap.rows);
+	const size_t area = (size_t)width * (size_t)height;
+	cl_float4* const planes = impl->hostPlanes.data();
+	for (int r = 0; r < height; ++r) {
+		for (int c = 0; c < width; ++c) {
+			const Normal n(normalMap.empty() ? Normal::ZERO : normalMap(r,c));
+			cl_float4& v = planes[r*width + c];
+			v.s[0] = n.x; v.s[1] = n.y; v.s[2] = n.z;
+			v.s[3] = depthMap(r,c);
+		}
+	}
+	CL_CHECK(clEnqueueWriteBuffer(impl->queue, impl->planes, CL_TRUE, 0, sizeof(cl_float4) * area, planes, 0, NULL, NULL));
+	CL_CHECK(clEnqueueWriteBuffer(impl->queue, impl->costs, CL_TRUE, 0, sizeof(float) * area, confMap.ptr<float>(), 0, NULL, NULL));
+	const std::pair<double,double> ms(impl->RunConfidence(width, height, !normalMap.empty(), false, request, confMap.ptr<float>()));
+	size_t numNonFinite = 0;
+	for (size_t i = 0; i < area; ++i)
+		if (!ISFINITE(confMap.ptr<float>()[i]))
+			++numNonFinite;
+	if (numNonFinite)
+		VERBOSE("error: OpenCL confidence: %u non-finite values in depth-map %u", (unsigned)numNonFinite, depthData.GetView().GetID());
+	++impl->numConfMaps;
+	DEBUG_EXTRA("Confidence-map %3u adjusted on the GPU using %u other images: kernels %.1f ms, longest %.1f ms (%s)",
+		depthData.GetView().GetID(), (unsigned)request.neighbors.size(), ms.first, ms.second, TD_TIMER_GET_FMT().c_str());
 	return true;
 }
 /*----------------------------------------------------------------*/
