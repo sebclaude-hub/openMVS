@@ -256,6 +256,8 @@ int main(int argc, LPCTSTR* argv)
 				return false;
 			if (!MVS::SyntheticSphericalTest())
 				return false;
+			if (!MVS::SyntheticDepthBaselineGPUTest(forceCPU))
+				return false;
 			#ifdef _USE_METAL
 			if (!MVS::MetalModelMathTest(forceCPU))
 				return false;
