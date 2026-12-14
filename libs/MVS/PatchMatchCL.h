@@ -98,8 +98,10 @@ public:
 	// estimates the depth-map of the reference (the first view) as the CUDA backend does (pyramid of
 	// nSubResolutionLevels, InitializeScore, nEstimationIters red-black iterations, FilterPlanes);
 	// returns false, before touching depthData, if this backend cannot estimate it (a spherical view,
-	// images beyond the device limits), so the caller estimates it on the CPU
-	bool EstimateDepthMap(const PlatformArr&, DepthData&);
+	// images beyond the device limits), so the caller estimates it on the CPU; with a request (the last
+	// geometric-consistency iteration) it also recalibrates the confidence from the buffers still on the
+	// device (request->done; else the caller's epilogue does, see AdjustConfidence)
+	bool EstimateDepthMap(const PlatformArr&, DepthData&, ConfAdjustRequest* pConfRequest = NULL);
 
 	// recalibrates the confidence of an estimated depth-map on the device (the epilogue of the last
 	// geometric-consistency iteration, as METAL::PatchMatch::AdjustConfidence) from its depth, normal and

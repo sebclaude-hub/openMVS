@@ -42,7 +42,8 @@
 // The reference is read from the PatchMatch buffers: planes (normal xyz, depth w) and the confidence,
 // either the raw ZNCC cost of the estimation (confFromCost: conf = cost >= 1 ? 0 : 1 - cost, the
 // conversion of the host) or a confidence uploaded from the host. ConfidencePosterior writes the
-// recalibrated confidence over that input in place.
+// recalibrated confidence over that input in place. A pixel the ignore mask of the reference discards
+// (hasKeep, its bit in keep clear) has no depth, as after the host's ApplyIgnoreMask (CUDA RefPackedAcc).
 //
 // Nothing here is contracted into fused multiply-adds, as on the CPU; exp and sqrt are single precision
 // (the CPU sweep evaluates exp in double), so the result differs from the CPU sweep by rounding only.
@@ -68,6 +69,7 @@ typedef struct {
 	int width, height;         // reference size
 	int hasNormal;             // the reference planes carry valid normals
 	int confFromCost;          // the confidence input holds the ZNCC cost
+	int hasKeep;               // keep holds the ignore mask: a bit per pixel, row-major, set = kept
 	// ConfRefine::Params
 	float s, tau, kPrior, w0, confFloor;
 	float minConfidence, thDepth;
@@ -126,12 +128,15 @@ inline float SoftConfW(float cN, float minConfidence, float epsConf) {
 // SEACAVE::Round2Int(float)
 inline int Round2Int(float x) { return (int)floor(x + 0.5f); }
 
-// the depth of a reference pixel
-inline float RefDepth(__global const float4* planes, int idx) { return planes[idx].w; }
+// the depth of a reference pixel; none where the ignore mask discards it
+inline float RefDepth(__global const float4* planes, __global const uint* keep, const ConfParams* p, int idx) {
+	return p->hasKeep && ((keep[idx >> 5] >> (idx & 31)) & 1u) == 0 ? 0.f : planes[idx].w;
+}
 
 // the depth plane around a pixel (DepthGeometry.h FitDepthGradient, DepthPlaneFit)
-bool FitDepthGradient(__global const float4* planes, int width, int height, int c, int r, float* depth, float2* gradient) {
-	const float d0 = RefDepth(planes, r*width + c);
+bool FitDepthGradient(__global const float4* planes, __global const uint* keep, const ConfParams* p, int c, int r, float* depth, float2* gradient) {
+	const int width = p->width, height = p->height;
+	const float d0 = RefDepth(planes, keep, p, r*width + c);
 	*depth = d0;
 	if (d0 <= 0.f)
 		return false;
@@ -145,7 +150,7 @@ bool FitDepthGradient(__global const float4* planes, int width, int height, int 
 			const int cc = c + i;
 			if ((i == 0 && j == 0) || cc < 0 || cc >= width)
 				continue;
-			const float d = RefDepth(planes, rr*width + cc);
+			const float d = RefDepth(planes, keep, p, rr*width + cc);
 			if (d > 0.f && IsDepthSimilar(d0, d, 0.03f)) {
 				const float depthDiff = d - d0;
 				hxx += i*i; hxy += i*j; hyy += j*j;
@@ -164,7 +169,7 @@ bool FitDepthGradient(__global const float4* planes, int width, int height, int 
 // the intra-map geometric prior (ConfidenceCUDA.cu PriorKernel, SceneDensify.cpp ComputeIntraMapPrior) into
 // the w of the state; K, Pconf and V start at 0
 __kernel __attribute__((reqd_work_group_size(8, 8, 1)))
-void ConfidencePrior(__global const float4* planes, const ConfParams p, __global float4* state)
+void ConfidencePrior(__global const float4* planes, __global const uint* keep, const ConfParams p, __global float4* state)
 {
 	const int c = get_global_id(0), r = get_global_id(1);
 	if (c >= p.width || r >= p.height)
@@ -172,7 +177,7 @@ void ConfidencePrior(__global const float4* planes, const ConfParams p, __global
 	const int idx = r*p.width + c;
 	float prior = 0.f;
 	float w; float2 grad;
-	if (FitDepthGradient(planes, p.width, p.height, c, r, &w, &grad)) {
+	if (FitDepthGradient(planes, keep, &p, c, r, &w, &grad)) {
 		const float band = p.thDepth * 3.f;
 		const float invKmin = 1.f/4.f;
 		int nInl = 0; float sumE2 = 0.f;
@@ -183,7 +188,7 @@ void ConfidencePrior(__global const float4* planes, const ConfParams p, __global
 				if (x == 0 && y == 0) continue;
 				const int cc = c + x;
 				if (cc < 0 || cc >= p.width) continue;
-				const float dN = RefDepth(planes, rr*p.width + cc);
+				const float dN = RefDepth(planes, keep, &p, rr*p.width + cc);
 				if (dN <= 0.f) continue;
 				const float dpred = w + grad.x*(float)x + grad.y*(float)y;
 				const float e = fabs(dN - dpred) / w;
@@ -232,14 +237,14 @@ bool SampleDepthBilinear(__global const float* depths, const ConfNeighbor* nb, f
 // the confirmation of the reference pixels by one neighbor (ConfidenceCUDA.cu SweepKernel, the body of
 // its neighbor loop): adds to K (x), Pconf (y) and V (z) of the state
 __kernel __attribute__((reqd_work_group_size(8, 8, 1)))
-void ConfidenceSweep(__global const float4* planes, const ConfParams p, const ConfNeighbor nb,
+void ConfidenceSweep(__global const float4* planes, __global const uint* keep, const ConfParams p, const ConfNeighbor nb,
 	__global const float* nbDepths, __global const float4* nbNormalConfs, __global float4* state)
 {
 	const int c = get_global_id(0), r = get_global_id(1);
 	if (c >= p.width || r >= p.height)
 		return;
 	const int idx = r*p.width + c;
-	const float depthRef = RefDepth(planes, idx);
+	const float depthRef = RefDepth(planes, keep, &p, idx);
 	if (depthRef <= 0.f)
 		return;
 	// u: the reference pixel as the fused transforms take it, (c*d, r*d, d)
@@ -292,13 +297,13 @@ void ConfidenceSweep(__global const float4* planes, const ConfParams p, const Co
 
 // the recalibrated confidence from the state (ConfRefine::Posterior), over the confidence input
 __kernel __attribute__((reqd_work_group_size(8, 8, 1)))
-void ConfidencePosterior(__global const float4* planes, const ConfParams p, __global const float4* state, __global float* conf)
+void ConfidencePosterior(__global const float4* planes, __global const uint* keep, const ConfParams p, __global const float4* state, __global float* conf)
 {
 	const int c = get_global_id(0), r = get_global_id(1);
 	if (c >= p.width || r >= p.height)
 		return;
 	const int idx = r*p.width + c;
-	if (RefDepth(planes, idx) <= 0.f) {
+	if (RefDepth(planes, keep, &p, idx) <= 0.f) {
 		conf[idx] = 0.f;
 		return;
 	}
