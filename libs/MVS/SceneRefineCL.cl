@@ -231,9 +231,72 @@ inline bool FaceBBox(const ProjectedFace* pf, const Camera* cam, int* ixMin, int
 	return *ixMin <= *ixMax && *iyMin <= *iyMax;
 }
 
-// The rasterizer: one work-item per face, the whole mesh into one view, in three passes over the same
-// arithmetic (CUDA does two with a 64-bit atomicMin of (depth bits << 32 | face id), which this device does
-// not have). Pass 1 (ProjectMeshDepth) atomic_min's the depth bits into every covered pixel (the depth is
+// the pixels of row iy that PixelBary can accept, [*xa,*xb] within [ixMin,ixMax]; false if none. Along a row each of
+// PixelBary's three edge tests is monotone in ix (EdgeFunction's ax = ix - x0 grows with ix, its products and
+// difference round monotonically, invArea > 0), so every test passes on a prefix or a suffix of the row and all
+// three on one interval; each end is found with the very expression PixelBary evaluates, from an estimate and
+// stepping until the test flips, so the interval holds exactly the pixels that pass the three tests: the loops over
+// it visit the same accepted pixels in the same order as the loops over the bounding box (bit for bit the same
+// results), without the box's empty corners, which are most of the box of a long thin face
+inline bool EdgeAccepts(const float2 a, const float2 b, const int ix, const int iy, const float invArea)
+{
+	const float2 p = (float2)((float)ix, (float)iy);
+	return !(EdgeFunction(a, b, p) * invArea < 0.f);
+}
+inline void EdgeSpan(const float2 a, const float2 b, const int iy, const float invArea, int* xa, int* xb)
+{
+	const float by = b.y - a.y; // the sign of d EdgeFunction(a,b,(ix,iy)) / d ix
+	if (*xa > *xb)
+		return;
+	if (!(by > 0.f) && !(by < 0.f)) {
+		// a horizontal edge: the test is the same along the row (also the fallback for a non-finite slope)
+		if (by == 0.f) {
+			if (!EdgeAccepts(a, b, *xa, iy, invArea))
+				*xb = *xa - 1;
+		}
+		return;
+	}
+	// estimated crossing of the edge with the row, clamped into the interval
+	const float xc = a.x + div_cr(((float)iy - a.y) * (b.x - a.x), by);
+	int x = clamp(convert_int_sat_rte(xc), *xa, *xb);
+	if (by > 0.f) {
+		// passes on a suffix: the first passing pixel
+		if (EdgeAccepts(a, b, x, iy, invArea)) {
+			while (x > *xa && EdgeAccepts(a, b, x - 1, iy, invArea))
+				--x;
+		} else {
+			do ++x; while (x <= *xb && !EdgeAccepts(a, b, x, iy, invArea));
+		}
+		*xa = x;
+	} else {
+		// passes on a prefix: the last passing pixel
+		if (EdgeAccepts(a, b, x, iy, invArea)) {
+			while (x < *xb && EdgeAccepts(a, b, x + 1, iy, invArea))
+				++x;
+		} else {
+			do --x; while (x >= *xa && !EdgeAccepts(a, b, x, iy, invArea));
+		}
+		*xb = x;
+	}
+}
+inline bool RowSpan(const ProjectedFace* pf, const int iy, const int ixMin, const int ixMax, int* xa, int* xb)
+{
+	*xa = ixMin; *xb = ixMax;
+	// the argument needs finite edge tests that cannot overflow (coordinates below 2^24): else the whole row of
+	// the box, as before
+	const float extent = fmax(fmax(fmax(fabs(pf->p0.x), fabs(pf->p0.y)), fmax(fabs(pf->p1.x), fabs(pf->p1.y))), fmax(fabs(pf->p2.x), fabs(pf->p2.y)));
+	if (!(extent < 16777216.f) || !isfinite(pf->invArea))
+		return true;
+	// PixelBary's tests in its order: b0 on edge (p1,p2), b1 on (p2,p0), b2 on (p0,p1)
+	EdgeSpan(pf->p1, pf->p2, iy, pf->invArea, xa, xb);
+	EdgeSpan(pf->p2, pf->p0, iy, pf->invArea, xa, xb);
+	EdgeSpan(pf->p0, pf->p1, iy, pf->invArea, xa, xb);
+	return *xa <= *xb;
+}
+
+// The rasterizer: one work-item per face (its pixels row by row, RowSpan), the whole mesh into one view, in
+// three passes over the same arithmetic (CUDA does two with a 64-bit atomicMin of (depth bits << 32 | face id),
+// which this device does not have). Pass 1 (ProjectMeshDepth) atomic_min's the depth bits into every covered pixel (the depth is
 // positive, so its bits order like the float; the host presets 0xFFFFFFFF), pass 2 (ProjectMeshFace)
 // atomic_min's the face id into the pixels whose minimum is the face's own depth (the host presets the face
 // map to NO_ID): together exactly the lexicographic minimum (depth, id) of CUDA's key, the same face map.
@@ -255,7 +318,10 @@ __kernel void ProjectMeshDepth(
 	if (!ProjectFace(vertices, vload3(f, faces), &cam, &pf) || !FaceBBox(&pf, &cam, &ixMin, &ixMax, &iyMin, &iyMax))
 		return;
 	for (int iy = iyMin; iy <= iyMax; ++iy) {
-		for (int ix = ixMin; ix <= ixMax; ++ix) {
+		int xa, xb;
+		if (!RowSpan(&pf, iy, ixMin, ixMax, &xa, &xb))
+			continue;
+		for (int ix = xa; ix <= xb; ++ix) {
 			float nb0, nb1, nb2, depth;
 			if (PixelBary(ix, iy, &pf, &nb0, &nb1, &nb2, &depth))
 				atomic_min(&depthBits[iy*cam.width + ix], as_uint(depth));
@@ -279,7 +345,10 @@ __kernel void ProjectMeshFace(
 	if (!ProjectFace(vertices, vload3(f, faces), &cam, &pf) || !FaceBBox(&pf, &cam, &ixMin, &ixMax, &iyMin, &iyMax))
 		return;
 	for (int iy = iyMin; iy <= iyMax; ++iy) {
-		for (int ix = ixMin; ix <= ixMax; ++ix) {
+		int xa, xb;
+		if (!RowSpan(&pf, iy, ixMin, ixMax, &xa, &xb))
+			continue;
+		for (int ix = xa; ix <= xb; ++ix) {
 			float nb0, nb1, nb2, depth;
 			if (!PixelBary(ix, iy, &pf, &nb0, &nb1, &nb2, &depth))
 				continue;
@@ -313,7 +382,10 @@ __kernel void ProjectMeshOwners(
 	if (!ProjectFace(vertices, vload3(f, faces), &cam, &pf) || !FaceBBox(&pf, &cam, &ixMin, &ixMax, &iyMin, &iyMax))
 		return;
 	for (int iy = iyMin; iy <= iyMax; ++iy) {
-		for (int ix = ixMin; ix <= ixMax; ++ix) {
+		int xa, xb;
+		if (!RowSpan(&pf, iy, ixMin, ixMax, &xa, &xb))
+			continue;
+		for (int ix = xa; ix <= xb; ++ix) {
 			float nb0, nb1, nb2, depth;
 			if (PixelBary(ix, iy, &pf, &nb0, &nb1, &nb2, &depth) && faceMap[iy*cam.width + ix] == f) {
 				atomic_or(&ownerBits[f >> 5], 1u << (f & 31));
@@ -871,7 +943,10 @@ __kernel void AccumulateFacePhoto(
 	float pixels = 0.f, foot = FLT_MAX;
 	uint faceBits = 0u;
 	for (int iy = iyMin; iy <= iyMax; ++iy) {
-		for (int ix = ixMin; ix <= ixMax; ++ix) {
+		int xa, xb;
+		if (!RowSpan(&pf, iy, ixMin, ixMax, &xa, &xb))
+			continue;
+		for (int ix = xa; ix <= xb; ++ix) {
 			const int pixIdx = iy*camA.width + ix;
 			if (faceMap[pixIdx] != f)
 				continue;
