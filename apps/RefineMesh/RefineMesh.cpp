@@ -112,7 +112,7 @@ bool Application::Initialize(size_t argc, LPCTSTR* argv)
 			#endif
 			), "verbosity level")
 		#endif
-		#ifdef _USE_CUDA
+		#if defined(_USE_CUDA) || defined(_USE_OPENCL)
 		("gpu-device", boost::program_options::value<std::string>(&SEACAVE::CUDA::desiredDeviceIDs)->default_value("-1"), "GPU device(s) for mesh refinement (-1 best GPU, -2/cpu/empty CPU, >=0 comma-separated IDs)")
 		#endif
 		;
@@ -339,16 +339,22 @@ int main(int argc, LPCTSTR* argv)
 		return EXIT_FAILURE;
 	}
 	TD_TIMER_START();
+	#if defined(_USE_CUDA) || defined(_USE_OPENCL)
 	#ifdef _USE_CUDA
+	#define REFINE_GPU_BACKEND "CUDA"
+	#else
+	#define REFINE_GPU_BACKEND "OpenCL"
+	#endif
 	bool bRefined(false);
 	// the Ceres optimizer exists only on the CPU path
 	if (!OPT::bUseCeres && !SEACAVE::CUDA::isCpuRequested(SEACAVE::CUDA::desiredDeviceIDs)) {
 		// refinement mutates the mesh in place (decimation, subdivision, moved vertices), so a
-		// CUDA attempt that dies mid-run leaves neither the input nor a valid output behind;
+		// GPU attempt that dies mid-run leaves neither the input nor a valid output behind;
 		// snapshot the input so the CPU fallback starts from what the user supplied instead of
 		// re-refining (and re-decimating) the half-refined wreck
 		Mesh::VertexArr backupVertices(scene.mesh.vertices);
 		Mesh::FaceArr backupFaces(scene.mesh.faces);
+		#ifdef _USE_CUDA
 		bRefined = scene.RefineMeshCUDA(OPT::nResolutionLevel, OPT::nMinResolution, OPT::nMaxViews,
 										OPT::fDecimateMesh, OPT::nCloseHoles, OPT::nEnsureEdgeSize,
 										OPT::nMaxFaceArea,
@@ -357,10 +363,20 @@ int main(int argc, LPCTSTR* argv)
 										OPT::fRegularityWeight,
 										OPT::fRatioRigidityElasticity,
 										OPT::fPlanarVertexRatio);
+		#else
+		bRefined = scene.RefineMeshCL(OPT::nResolutionLevel, OPT::nMinResolution, OPT::nMaxViews,
+									  OPT::fDecimateMesh, OPT::nCloseHoles, OPT::nEnsureEdgeSize,
+									  OPT::nMaxFaceArea,
+									  OPT::nScales, OPT::fScaleStep,
+									  OPT::nAlternatePair,
+									  OPT::fRegularityWeight,
+									  OPT::fRatioRigidityElasticity,
+									  OPT::fPlanarVertexRatio);
+		#endif
 		// announce the fallback: it used to be silent, so a log reader could not tell a CPU
 		// rerun after a failed CUDA attempt from a run where the CPU path was chosen outright
 		if (!bRefined) {
-			VERBOSE("CUDA mesh refinement failed: falling back to the CPU implementation");
+			VERBOSE(REFINE_GPU_BACKEND " mesh refinement failed: falling back to the CPU implementation");
 			scene.mesh.Release();
 			scene.mesh.vertices.Swap(backupVertices);
 			scene.mesh.faces.Swap(backupFaces);
