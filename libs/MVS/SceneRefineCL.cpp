@@ -229,7 +229,7 @@ public:
 	std::shared_ptr<CL::Device> dev;
 	cl_command_queue queue = NULL;
 	cl_program program = NULL;
-	cl_kernel kProjectMeshDepth = NULL, kProjectMeshFace = NULL, kProjectMeshOwners = NULL;
+	cl_kernel kVertexOutcodes = NULL, kListFaceCandidates = NULL, kProjectMeshDepth = NULL, kProjectMeshFace = NULL, kProjectMeshOwners = NULL;
 	cl_kernel kComputeFaceNormal = NULL, kComputeSmoothnessGradient = NULL, kFaceHistogram = NULL, kReduceFaceAreasPair = NULL;
 	cl_kernel kCountOwners = NULL, kScanViewCounts = NULL, kCompactOwners = NULL, kSortOwnersTile = NULL;
 	cl_kernel kFaceDepth = NULL, kPixelRays = NULL, kImageMeshWarp = NULL, kComputeWindowStats = NULL, kAccumulateFacePhoto = NULL;
@@ -247,7 +247,7 @@ public:
 	Buffer projDepth, mask, dirBits, imageAB, gradSum, depthA, raysA;
 	// the rasterizer's list of the faces a view keeps (one word per pixel of the largest view; a longer list
 	// overflows, and the passes run over all faces) and its length
-	Buffer faceList, faceListCount;
+	Buffer faceList, faceListCount, vertexOutcodes;
 	// the work-items of the passes over the face list (each loops over the list with this stride)
 	static constexpr size_t RasterGrid = 65536;
 	Buffer statsBlockSums; // 2 floats per window-statistics block of every pair-direction of one evaluation
@@ -315,12 +315,12 @@ MeshRefineCL::~MeshRefineCL()
 		view.faceMap.Release();
 		view.keepMask.Release();
 	}
-	for (Buffer* b: {&vertices, &faces, &faceNormals, &projDepth, &mask, &dirBits, &imageAB, &gradSum, &depthA, &raysA, &faceList, &faceListCount, &statsBlockSums, &terms,
+	for (Buffer* b: {&vertices, &vertexOutcodes, &faces, &faceNormals, &projDepth, &mask, &dirBits, &imageAB, &gradSum, &depthA, &raysA, &faceList, &faceListCount, &statsBlockSums, &terms,
 			&vertexVerticesCont, &vertexVerticesSizes, &vertexVerticesPointers, &vertBoundary,
 			&vertexFacesCont, &vertexFacesSizes, &vertexFacesPointers, &faceHist[0], &faceHist[1], &faceAreas, &ownerBits,
 			&ownerCounts, &ownerOffsets, &ownerList, &ownerListSorted, &cameras, &faceAcc, &facePixels, &faceFoot, &dirWord, &vertexCount})
 		b->Release();
-	for (cl_kernel k: {kProjectMeshDepth, kProjectMeshFace, kProjectMeshOwners, kComputeFaceNormal, kComputeSmoothnessGradient, kFaceHistogram, kReduceFaceAreasPair,
+	for (cl_kernel k: {kVertexOutcodes, kListFaceCandidates, kProjectMeshDepth, kProjectMeshFace, kProjectMeshOwners, kComputeFaceNormal, kComputeSmoothnessGradient, kFaceHistogram, kReduceFaceAreasPair,
 			kCountOwners, kScanViewCounts, kCompactOwners, kSortOwnersTile, kFaceDepth, kPixelRays, kImageMeshWarp, kComputeWindowStats, kAccumulateFacePhoto,
 			kReduceBlockSums, kGatherVertexPhoto})
 		if (k)
@@ -357,6 +357,8 @@ bool MeshRefineCL::InitKernels()
 		Refine::Border, Refine::HalfSize, Refine::MinWindowCount, (double)Refine::VarFloor, (double)Refine::ReliabilityVarOffset), kSceneRefineCL, "mesh refinement");
 	if (program == NULL)
 		return false;
+	kVertexOutcodes = Kernel("VertexOutcodes");
+	kListFaceCandidates = Kernel("ListFaceCandidates");
 	kProjectMeshDepth = Kernel("ProjectMeshDepth");
 	kProjectMeshFace = Kernel("ProjectMeshFace");
 	kProjectMeshOwners = Kernel("ProjectMeshOwners");
@@ -520,8 +522,8 @@ size_t MeshRefineCL::DeviceMemoryEstimate(unsigned nScales, float fScaleStep) co
 	// the reference rays, one float per column and row, are negligible)
 	bytes += maxArea * 25;
 	bytes += (maxArea / (16*16) + 1) * 2*sizeof(float) * NumDirections();
-	// the input mesh during the preparation of the first scale: vertices, faces, the face histograms and areas
-	bytes += (double)scene.mesh.vertices.size() * sizeof(Vertex) +
+	// the input mesh during the preparation of the first scale: vertices and their outcodes, faces, the face histograms and areas
+	bytes += (double)scene.mesh.vertices.size() * (sizeof(Vertex) + sizeof(uint8_t)) +
 		(double)scene.mesh.faces.size() * (sizeof(Face) + 2*sizeof(uint32_t) + sizeof(uint16_t));
 	return (size_t)bytes;
 }
@@ -782,7 +784,8 @@ void MeshRefineCL::ListCameraFaces(bool bOwnerBits)
 {
 	ASSERT(views.size() == images.size()); // InitImages() prepared the views
 	ASSERT(faces.size >= sizeof(Face)*scene.mesh.faces.size());
-	if (!Upload(vertices, scene.mesh.vertices.GetData(), sizeof(Vertex)*scene.mesh.vertices.size(), "the vertices"))
+	if (!Upload(vertices, scene.mesh.vertices.GetData(), sizeof(Vertex)*scene.mesh.vertices.size(), "the vertices") ||
+		!Ensure(vertexOutcodes, sizeof(uint8_t)*scene.mesh.vertices.size(), "the vertex outcodes"))
 		return; // Failed()
 	if (bOwnerBits && !Ensure(ownerBits, sizeof(uint32_t)*OwnerWords()*images.size(), "the owner bits"))
 		return;
@@ -793,8 +796,9 @@ void MeshRefineCL::ListCameraFaces(bool bOwnerBits)
 	}
 }
 
-// pass 1 elects per pixel the nearest depth and lists the faces the view keeps, pass 2 the lowest face id at
-// that depth, pass 3 the owner bits, both over the list (see SceneRefineCL.cl); the face map is preset to NO_ID
+// the vertices' outcodes list the faces that may be visible in the view, then over that list pass 1 elects per
+// pixel the nearest depth, pass 2 the lowest face id at that depth, pass 3 the owner bits (see
+// SceneRefineCL.cl); the face map is preset to NO_ID
 // so that no pixel carries the view's previous rasterization forward. No depth map is kept: the kernels that
 // need a pixel's depth recompute it from its face
 void MeshRefineCL::ProjectMesh(const Camera& camera, const Image8U::Size& size, uint32_t idxImage, bool bOwnerBits)
@@ -811,7 +815,11 @@ void MeshRefineCL::ProjectMesh(const Camera& camera, const Image8U::Size& size, 
 	ASSERT(numFaces > 0);
 	const cl_uint listCapacity((cl_uint)(faceList.size / sizeof(uint32_t)));
 	const size_t listItems(MINF((size_t)numFaces, RasterGrid));
-	Launch(kProjectMeshDepth, numFaces, vertices.mem, faces.mem, projDepth.mem, faceList.mem, faceListCount.mem, listCapacity, cam, numFaces);
+	const cl_uint numVertices((cl_uint)scene.mesh.vertices.GetSize());
+	ASSERT(vertexOutcodes.size >= sizeof(uint8_t)*numVertices);
+	Launch(kVertexOutcodes, numVertices, vertices.mem, vertexOutcodes.mem, cam, numVertices);
+	Launch(kListFaceCandidates, numFaces, faces.mem, vertexOutcodes.mem, faceList.mem, faceListCount.mem, listCapacity, numFaces);
+	Launch(kProjectMeshDepth, listItems, vertices.mem, faces.mem, projDepth.mem, faceList.mem, faceListCount.mem, listCapacity, cam, numFaces);
 	Launch(kProjectMeshFace, listItems, vertices.mem, faces.mem, projDepth.mem, view.faceMap.mem, faceList.mem, faceListCount.mem, listCapacity, cam, numFaces);
 	if (bOwnerBits) {
 		const size_t numWords(OwnerWords());
