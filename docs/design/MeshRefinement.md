@@ -6,18 +6,21 @@
 multi-scale subdivision pass with a gradient-descent optimization that pulls the surface toward
 photo-consistency while a Laplacian regularizer keeps it smooth.
 
-Two implementations exist side by side: the CPU path in `libs/MVS/SceneRefine.cpp`
-(`MeshRefine`/`Scene::RefineMesh`) and the CUDA path split across `libs/MVS/SceneRefineCUDA.cpp`
+Three implementations exist side by side: the CPU path in `libs/MVS/SceneRefine.cpp`
+(`MeshRefine`/`Scene::RefineMesh`), the CUDA path split across `libs/MVS/SceneRefineCUDA.cpp`
 (`MeshRefineCUDA`/`Scene::RefineMeshCUDA`) and `libs/MVS/SceneRefineCUDA.cu`/`.inl` (device kernels
-and launch wrappers). One file both backends share outright: `libs/MVS/SceneRefineCommon.h/.cpp` —
+and launch wrappers), and the OpenCL path (`OpenMVS_USE_OPENCL`) in `libs/MVS/SceneRefineCL.cpp`
+(`MeshRefineCL`/`Scene::RefineMeshCL`) and `libs/MVS/SceneRefineCL.cl` (kernels, embedded at build
+time), on the device `libs/MVS/CLDevice.h/.cpp` shares with the OpenCL PatchMatch. A build has CUDA
+or OpenCL, not both. One file all backends share outright: `libs/MVS/SceneRefineCommon.h/.cpp` —
 the scalar math both must compute identically, the `OPTREFINE` configuration space, the per-view
 image/mask preparation, the shared mesh-preparation template (`PrepareRefineMesh`), and the
 vertex-position stepper (`MeshRefineStep`). There is no `SceneRefine.h`; `MeshRefine`/
-`MeshRefineCUDA` are translation-unit-local classes. `apps/RefineMesh/RefineMesh.cpp` is the CLI
+`MeshRefineCUDA`/`MeshRefineCL` are translation-unit-local classes. `apps/RefineMesh/RefineMesh.cpp` is the CLI
 driver.
 
-The CPU path is the reference implementation. The CUDA path is required to reach the same surface
-(§2.9 lists where it legitimately differs); a CUDA/CPU disagreement outside the documented
+The CPU path is the reference implementation. The GPU paths are required to reach the same surface
+(§2.10 lists where they legitimately differ); a GPU/CPU disagreement outside the documented
 floating-point tolerance is a bug, not an acceptable variant.
 
 Scope is deliberately the PAMI 2012 formulation: photo-consistency scored on a masked 7x7 ZNCC
@@ -37,7 +40,9 @@ stage.
 to `-1`, so a CUDA build refines on the best GPU unless the CPU is requested. Refinement mutates the
 mesh in place, so `main` snapshots `scene.mesh.vertices`/`faces` before a CUDA attempt; if
 `Scene::RefineMeshCUDA` returns `false`, it restores the snapshot and runs `Scene::RefineMesh` (CPU)
-on the original input.
+on the original input. An OpenCL build takes the same branch with `Scene::RefineMeshCL` (same
+arguments, same `--gpu-device` option and default, same snapshot and logged fallback); the device is
+the one `CL::AcquireDevice` selects for the whole process.
 
 `--mesh-file/-m` defaults to `<input-file-without-extension>.ply` only when the archive type is
 `ARCHIVE_MVS`; with a `.mvs` input that resolves to the dense point cloud's `.ply`, not a mesh, and
@@ -283,7 +288,7 @@ actual stop), `gradient_tolerance=parameter_tolerance=0`. The arm refuses `--alt
 not abort the whole refinement. A finite-difference gate, `Scene::RefineMeshEnergyProbe`, validates
 the analytic gradient against a numerical one and is exercised by the test suite.
 
-### 2.10 CPU/CUDA: what is shared vs what legitimately differs
+### 2.10 CPU/CUDA/OpenCL: what is shared vs what legitimately differs
 
 Identical by construction: the shared scalar header (`SceneRefineCommon.h`), the 7x7 window, the
 visibility test, the image-gradient stencil (sampled from the image for modes 1/3, built once
@@ -302,6 +307,37 @@ convention (front faces only, perspective-correct barycentric coordinates), and 
 
 CUDA also prefetches the next scale's images on a host thread while the current scale's optimization
 runs (`MeshRefineCUDA::PrefetchImages`), so a scale switch pays only the vertex/image upload.
+
+**OpenCL** (`SceneRefineCL.cpp/.cl`) ports the CUDA kernels one by one, with the same algorithm, orders,
+thresholds, accumulation structure and prefetch, and the CUDA refusals (pinhole cameras only, no
+planar-vertex removal, no Ceres arm). The scalar math of `SceneRefineCommon.h` is copied expression for
+expression into the kernel file (OpenCL C cannot include the header). Where it differs from CUDA, and
+why:
+
+| Aspect | CUDA | OpenCL |
+|---|---|---|
+| Rasterizer depth test | one 64-bit `atomicMin` of (depth bits, face id) | three passes over the same per-face computation (`ProjectMeshDepth`, `ProjectMeshFace`, `ProjectMeshOwners`): 32-bit `atomic_min` of the depth bits, then of the face id where the depth won, then one `atomic_or` per face into its owner bit; the same lexicographic minimum, so the same face map (rusticl/radeonsi has no 64-bit atomics) |
+| Owner bits | warp ballot | `atomic_or` once per face; the owner lists are counted, scanned in local memory, compacted and tile-sorted (`CountOwners`, `ScanViewCounts`, `CompactOwners`, `SortOwnersTile`) |
+| Direction count per vertex | 64-bit (group, bits) stamp swapped in with `atomicCAS` | a 32-bit word per vertex holding the current group's direction bits, cleared before every group; `atomic_or` returns the old word, the new bits go into an integer `atomic_add` count; the same count |
+| Rounding | `__f*_rn` intrinsics | `#pragma OPENCL FP_CONTRACT OFF` in the whole program, correctly rounded division and square root (`div_cr`, `sqrt_cr`) where the device does not round them correctly |
+| Image B sampling | hardware bilinear `tex2D` | hardware bilinear sampler by default (`-DHW_FILTER=1`); `-DHW_FILTER=0` samples in software like the CPU's `Sampler::Linear`, for the parity check against the CPU |
+| Launches | the evaluation recorded once per scale as a CUDA graph | every kernel enqueued on one in-order queue, a `clFlush` after every rasterized view, pair-direction and accumulation: rusticl submits everything up to the next flush or blocking call as one GPU job, and a whole evaluation in one job exceeds the 2 s GPU watchdog |
+| Device memory | allocated as needed, a failed allocation is an error | the whole residency (every view's images of all scales, its face map and keep-mask at the finest size, the scratch of the largest view, the input mesh) estimated before any work (`MeshRefineCL::DeviceMemoryEstimate`) against a budget of free memory − 1/20 of the device − 64 MiB; over it, and on any later allocation that does not fit (the evaluation buffers, sized by the prepared mesh), `RefineMeshCL` returns `false` with the need and the budget in the log, and `main` falls back to the CPU |
+
+Kernel build options (appended through the environment variable `OPENMVS_OPENCL_BUILD_OPTIONS`, which
+is meant for checks only): `-DHW_FILTER=0` (above), `-DGEGENPROBE_RASTER=1` (the face pass takes the
+largest id: the rasterization check must fail), `-DGEGENPROBE_REFINE=1` (`ComputeWindowStats` flips the
+sign of the photometric term: `MeshRefineSyntheticTest` and the parity check must fail).
+`OPENMVS_OPENCL_TEST_FREE_MB` overrides the free device memory the budget starts from (tests only).
+
+Measured parity (ETH3D pipes at `--resolution-level 1`, the coarse scale's first evaluation of the same
+prepared mesh, CPU on one thread, OpenCL with `-DHW_FILTER=0`): face maps equal on >= 99.99% of the
+pixels, every difference at a face edge; Laplacian equal, bi-Laplacian within 1e-5 relative on 99.9997%
+of the vertices; photometric gradient per vertex within 0.97% at the 95th percentile; direction count
+per vertex equal on 99.90% of the vertices, the rest almost all off by one, as often up as down; `S` within 4e-6 of the
+double-precision sum of the CPU's own per-pixel terms. The CPU's `S` itself is 1.1e-3 higher: it sums
+each pair-direction's terms in a `float` running sum, which drifts up to +2e-3 against a double sum on
+the large directions; the GPU sums fixed 16x16 blocks in a tree and the blocks in slot order.
 
 ## 3. Parameters and defaults
 
@@ -362,14 +398,14 @@ runs (`MeshRefineCUDA::PrefetchImages`), so a scale switch pays only the vertex/
    earlier `Clean` call and the field is measured after them (§2.3, §2.8); `Mesh::Clean` asserts
    this. `maxEdgeScale` therefore defaults to 0, like every other stage.
 5. **`w * MeshRefineStep::StepMax <= 1` is required** (explicit-flow stability of the stepper's
-   explicit update), enforced at the entry of `Scene::RefineMesh`/`RefineMeshCUDA`; the Ceres arm is
+   explicit update), enforced at the entry of `Scene::RefineMesh`/`RefineMeshCUDA`/`RefineMeshCL`; the Ceres arm is
    exempt (a line search has no such bound).
 6. **The CPU backend is not bit-reproducible run to run** unless `--max-threads 1` (per-pair
-   contributions are summed under a lock in whatever order threads complete). **The CUDA backend is
-   bit-reproducible** (face-parallel accumulation, ordered gather, ordered score reduction, no float
-   atomics).
-7. **CPU/CUDA parity is a bug finder, not an exact-equality gate.** Camera-projection precision and
-   float reassociation keep the two backends ~0.1-2% apart per vertex at the tail; a large
+   contributions are summed under a lock in whatever order threads complete). **The CUDA and OpenCL
+   backends are bit-reproducible** (face-parallel accumulation, ordered gather, ordered score
+   reduction, no float atomics; the OpenCL tile sort's order inside a tile does not reach the result).
+7. **CPU/GPU parity is a bug finder, not an exact-equality gate.** Camera-projection precision and
+   float reassociation keep the backends ~0.1-2% apart per vertex at the tail; a large
    disagreement is a bug, a small one is the documented approximation floor (§2.10).
 8. **`S` is photometric only**, in `[0,2]`. The regularizer is not folded into it — doing so would
    break its dimensionless range and its scale invariance, which the stepper depends on.
@@ -562,4 +598,7 @@ one `RefineMesh` run per cell, CPU/CUDA as noted.
    depth at the warp tap from its face (`pixelDepth`), byte-identical output, Truck (251 x 2 MP)
    8.85 -> 6.86 GB at +2% wall. A very large or very high-resolution scene can still exceed a
    single GPU's memory at the finest scale; the fix is to stream views in and out of residency,
-   which is unimplemented.
+   which is unimplemented. The OpenCL backend has the same residency (the face map stored once at
+   the finest size); it checks it before any work and falls back to the CPU when it does not fit (on a
+   4 GB device, ETH3D pipes at `--resolution-level 1` is estimated at 1.1 GB, while facade at that level
+   and full resolution are estimated beyond the budget).
