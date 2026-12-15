@@ -57,6 +57,7 @@
 // Build options (negative tests only, never in production):
 //   -DGEGENPROBE_RASTER=1 ProjectMeshFace takes the largest face id instead of the smallest
 //   -DGEGENPROBE_REFINE=1 ComputeWindowStats flips the sign of the per-pixel photometric term
+//   -DGEGENPROBE_FACELIST=1 ProjectMeshDepth leaves every 997th kept face out of the list of passes 2 and 3
 
 #pragma OPENCL FP_CONTRACT OFF
 
@@ -70,6 +71,9 @@
 #endif
 #ifndef GEGENPROBE_REFINE
 #define GEGENPROBE_REFINE 0
+#endif
+#ifndef GEGENPROBE_FACELIST
+#define GEGENPROBE_FACELIST 0
 #endif
 #define WINDOW_AREA ((2*HALF_SIZE+1)*(2*HALF_SIZE+1))
 
@@ -302,31 +306,73 @@ inline bool RowSpan(const ProjectedFace* pf, const int iy, const int ixMin, cons
 // map to NO_ID): together exactly the lexicographic minimum (depth, id) of CUDA's key, the same face map.
 // Pass 3 (ProjectMeshOwners, only where the owner bits are wanted) sets the face's bit in the view's owner
 // words iff it won at least one pixel (CUDA's ballot): one atomic_or per face, into words the host zeroed.
+// Only about a fifth of the faces survive ProjectFace and FaceBBox in a view, scattered over the face ids so
+// that nearly every wave holds some; the projection alone was about half of the rasterizer's time. So pass 1
+// also appends the faces it keeps to a list (faceList, its length in *listCount, which the host zeroed), and
+// passes 2 and 3 loop over that list with a fixed grid instead of over all faces. Every write of the passes is
+// an atomic min/or, so neither the list's order (it depends on the scheduling) nor the grid changes the face map
+// or the owner bits. Should the list overflow (*listCount > listCapacity) passes 2 and 3 loop over all faces as
+// before (same result).
 
-__kernel void ProjectMeshDepth(
-	__global const float* restrict vertices,
-	__global const uint* restrict faces,
-	__global uint* restrict depthBits,
-	const Camera cam,
-	const uint numFaces)
+#define RASTER_GROUP 64 // the work-group size of ProjectMeshDepth (MeshRefineCL::Launch)
+
+// the depth bits of the face's pixels into depthBits (pass 1)
+inline void RasterDepth(const ProjectedFace* pf, const int ixMin, const int ixMax, const int iyMin, const int iyMax,
+	__global uint* restrict depthBits, const int width)
 {
-	const uint f = get_global_id(0);
-	if (f >= numFaces)
-		return;
-	ProjectedFace pf;
-	int ixMin, ixMax, iyMin, iyMax;
-	if (!ProjectFace(vertices, vload3(f, faces), &cam, &pf) || !FaceBBox(&pf, &cam, &ixMin, &ixMax, &iyMin, &iyMax))
-		return;
 	for (int iy = iyMin; iy <= iyMax; ++iy) {
 		int xa, xb;
-		if (!RowSpan(&pf, iy, ixMin, ixMax, &xa, &xb))
+		if (!RowSpan(pf, iy, ixMin, ixMax, &xa, &xb))
 			continue;
 		for (int ix = xa; ix <= xb; ++ix) {
 			float nb0, nb1, nb2, depth;
-			if (PixelBary(ix, iy, &pf, &nb0, &nb1, &nb2, &depth))
-				atomic_min(&depthBits[iy*cam.width + ix], as_uint(depth));
+			if (PixelBary(ix, iy, pf, &nb0, &nb1, &nb2, &depth))
+				atomic_min(&depthBits[iy*width + ix], as_uint(depth));
 		}
 	}
+}
+
+// the face of list position i (passes 2 and 3): the list if it holds every kept face, else every face
+inline uint ListedFace(__global const uint* restrict faceList, const bool bList, const uint i)
+{
+	return bList ? faceList[i] : i;
+}
+
+__kernel __attribute__((reqd_work_group_size(RASTER_GROUP, 1, 1)))
+void ProjectMeshDepth(
+	__global const float* restrict vertices,
+	__global const uint* restrict faces,
+	__global uint* restrict depthBits,
+	__global uint* restrict faceList,
+	__global uint* restrict listCount,
+	const uint listCapacity,
+	const Camera cam,
+	const uint numFaces)
+{
+	__local uint groupCount, groupBase;
+	const uint f = get_global_id(0), lid = get_local_id(0);
+	if (lid == 0)
+		groupCount = 0;
+	barrier(CLK_LOCAL_MEM_FENCE);
+	ProjectedFace pf;
+	int ixMin, ixMax, iyMin, iyMax;
+	const bool bKeep = f < numFaces && ProjectFace(vertices, vload3(f, faces), &cam, &pf) && FaceBBox(&pf, &cam, &ixMin, &ixMax, &iyMin, &iyMax);
+	// the group's kept faces: a slot each in local memory, then one global atomic per group for their place
+	uint slot = 0;
+	if (bKeep)
+		slot = atomic_inc(&groupCount);
+	barrier(CLK_LOCAL_MEM_FENCE);
+	if (lid == 0)
+		groupBase = groupCount > 0 ? atomic_add(listCount, groupCount) : 0;
+	barrier(CLK_LOCAL_MEM_FENCE);
+	if (!bKeep)
+		return;
+	#if GEGENPROBE_FACELIST
+	if (f % 997 != 0) // counter-check of the list: some kept faces are missing from passes 2 and 3
+	#endif
+	if (groupBase + slot < listCapacity)
+		faceList[groupBase + slot] = f;
+	RasterDepth(&pf, ixMin, ixMax, iyMin, iyMax, depthBits, cam.width);
 }
 
 __kernel void ProjectMeshFace(
@@ -334,34 +380,57 @@ __kernel void ProjectMeshFace(
 	__global const uint* restrict faces,
 	__global const uint* restrict depthBits,
 	__global uint* restrict faceMap,
+	__global const uint* restrict faceList,
+	__global const uint* restrict listCount,
+	const uint listCapacity,
 	const Camera cam,
 	const uint numFaces)
 {
-	const uint f = get_global_id(0);
-	if (f >= numFaces)
-		return;
-	ProjectedFace pf;
-	int ixMin, ixMax, iyMin, iyMax;
-	if (!ProjectFace(vertices, vload3(f, faces), &cam, &pf) || !FaceBBox(&pf, &cam, &ixMin, &ixMax, &iyMin, &iyMax))
-		return;
-	for (int iy = iyMin; iy <= iyMax; ++iy) {
-		int xa, xb;
-		if (!RowSpan(&pf, iy, ixMin, ixMax, &xa, &xb))
+	const uint count = *listCount;
+	const bool bList = count <= listCapacity;
+	const uint n = bList ? count : numFaces;
+	for (uint i = get_global_id(0); i < n; i += get_global_size(0)) {
+		const uint f = ListedFace(faceList, bList, i);
+		ProjectedFace pf;
+		int ixMin, ixMax, iyMin, iyMax;
+		if (!ProjectFace(vertices, vload3(f, faces), &cam, &pf) || !FaceBBox(&pf, &cam, &ixMin, &ixMax, &iyMin, &iyMax))
 			continue;
-		for (int ix = xa; ix <= xb; ++ix) {
-			float nb0, nb1, nb2, depth;
-			if (!PixelBary(ix, iy, &pf, &nb0, &nb1, &nb2, &depth))
+		for (int iy = iyMin; iy <= iyMax; ++iy) {
+			int xa, xb;
+			if (!RowSpan(&pf, iy, ixMin, ixMax, &xa, &xb))
 				continue;
-			const int pixIdx = iy*cam.width + ix;
-			if (depthBits[pixIdx] == as_uint(depth)) {
-				#if GEGENPROBE_RASTER
-				atomic_max(&faceMap[pixIdx], f); // counter-check of the rasterization test: never replaces NO_ID
-				#else
-				atomic_min(&faceMap[pixIdx], f);
-				#endif
+			for (int ix = xa; ix <= xb; ++ix) {
+				float nb0, nb1, nb2, depth;
+				if (!PixelBary(ix, iy, &pf, &nb0, &nb1, &nb2, &depth))
+					continue;
+				const int pixIdx = iy*cam.width + ix;
+				if (depthBits[pixIdx] == as_uint(depth)) {
+					#if GEGENPROBE_RASTER
+					atomic_max(&faceMap[pixIdx], f); // counter-check of the rasterization test: never replaces NO_ID
+					#else
+					atomic_min(&faceMap[pixIdx], f);
+					#endif
+				}
 			}
 		}
 	}
+}
+
+// whether the face won at least one pixel of the face map (pass 3)
+inline bool FaceOwnsPixel(const ProjectedFace* pf, const int ixMin, const int ixMax, const int iyMin, const int iyMax,
+	__global const uint* restrict faceMap, const int width, const uint f)
+{
+	for (int iy = iyMin; iy <= iyMax; ++iy) {
+		int xa, xb;
+		if (!RowSpan(pf, iy, ixMin, ixMax, &xa, &xb))
+			continue;
+		for (int ix = xa; ix <= xb; ++ix) {
+			float nb0, nb1, nb2, depth;
+			if (PixelBary(ix, iy, pf, &nb0, &nb1, &nb2, &depth) && faceMap[iy*width + ix] == f)
+				return true;
+		}
+	}
+	return false;
 }
 
 __kernel void ProjectMeshOwners(
@@ -370,28 +439,23 @@ __kernel void ProjectMeshOwners(
 	__global const uint* restrict faceMap,
 	__global uint* restrict ownerBits,
 	const uint ownerOffset,
+	__global const uint* restrict faceList,
+	__global const uint* restrict listCount,
+	const uint listCapacity,
 	const Camera cam,
 	const uint numFaces)
 {
 	ownerBits += ownerOffset; // the words of this view
-	const uint f = get_global_id(0);
-	if (f >= numFaces)
-		return;
-	ProjectedFace pf;
-	int ixMin, ixMax, iyMin, iyMax;
-	if (!ProjectFace(vertices, vload3(f, faces), &cam, &pf) || !FaceBBox(&pf, &cam, &ixMin, &ixMax, &iyMin, &iyMax))
-		return;
-	for (int iy = iyMin; iy <= iyMax; ++iy) {
-		int xa, xb;
-		if (!RowSpan(&pf, iy, ixMin, ixMax, &xa, &xb))
-			continue;
-		for (int ix = xa; ix <= xb; ++ix) {
-			float nb0, nb1, nb2, depth;
-			if (PixelBary(ix, iy, &pf, &nb0, &nb1, &nb2, &depth) && faceMap[iy*cam.width + ix] == f) {
-				atomic_or(&ownerBits[f >> 5], 1u << (f & 31));
-				return;
-			}
-		}
+	const uint count = *listCount;
+	const bool bList = count <= listCapacity;
+	const uint n = bList ? count : numFaces;
+	for (uint i = get_global_id(0); i < n; i += get_global_size(0)) {
+		const uint f = ListedFace(faceList, bList, i);
+		ProjectedFace pf;
+		int ixMin, ixMax, iyMin, iyMax;
+		if (ProjectFace(vertices, vload3(f, faces), &cam, &pf) && FaceBBox(&pf, &cam, &ixMin, &ixMax, &iyMin, &iyMax) &&
+			FaceOwnsPixel(&pf, ixMin, ixMax, iyMin, iyMax, faceMap, cam.width, f))
+			atomic_or(&ownerBits[f >> 5], 1u << (f & 31));
 	}
 }
 
