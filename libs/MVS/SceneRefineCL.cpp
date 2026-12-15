@@ -138,9 +138,14 @@ public:
 	bool InitKernels();
 	// the device memory the refinement is estimated to need (images of every scale, the finest scale's face
 	// maps and per-pixel scratch, the input mesh during the preparation of the first scale), and the budget
-	// it may use (the free memory less a twentieth of the device and 64MB, as the depth-map workers)
+	// it may use (the free memory less a twentieth of the device and 64MB, as the depth-map workers). The
+	// evaluation's buffers (about 100 bytes per face of the prepared mesh: normals, accumulators, owner bits and
+	// lists; 120 per vertex: terms and adjacency) are not in it, as the prepared mesh is not known before the
+	// preparation (on ETH3D a fifth to a quarter of the input, on a coarse input many times more): they are
+	// checked when they are allocated, after each scale's preparation, and the refinement fails then (Failed())
 	size_t DeviceMemoryEstimate(unsigned nScales, float fScaleStep) const;
 	size_t DeviceMemoryBudget() const { return budget; }
+	size_t DeviceMemoryAllocated() const { return allocated; }
 
 	bool InitImages(float scale, float sigma=0);
 	void PrefetchImages(float scale, float sigma);
@@ -155,6 +160,8 @@ public:
 	void ListFaceAreas(Mesh::AreaArr& maxAreas);
 	void ComputeNormalFaces();
 	bool ScoreMesh(MeshRefineStep::Terms& terms);
+	void ProcessPair(uint32_t idxImageA, uint32_t idxImageB, uint32_t& numSlots, uint32_t dirBit);
+	void AccumulateView(uint32_t idxImageA);
 	void ComputeSmoothnessGradient(uint32_t numVertices);
 
 	// float offsets of the fields of `terms`/`termsHost` for N vertices (MeshRefineCUDA::TermsLayout)
@@ -175,8 +182,22 @@ protected:
 	cl_mem CreateImage(const Image32F& image, const char* what);
 	bool Account(size_t size, const char* what);
 	template <typename... Args>
+	void SetArgs(cl_kernel kernel, const Args&... args);
+	// one work-item per item, in groups of 64 (the wave size of GCN)
+	template <typename... Args>
 	void Launch(cl_kernel kernel, size_t numItems, const Args&... args);
+	// numGroups work-groups of OwnerGroupSize work-items (the owner-list kernels and ReduceBlockSums)
+	template <typename... Args>
+	void LaunchGroups(cl_kernel kernel, size_t numGroups, const Args&... args);
+	// one work-item per pixel of a width x height view, in 16x16 work-groups (ComputeWindowStats)
+	template <typename... Args>
+	void LaunchTiles(cl_kernel kernel, int width, int height, const Args&... args);
 	cl_kernel Kernel(const char* name);
+	// end the GPU job: rusticl submits everything enqueued since the last flush or blocking call as one job, which
+	// the GPU watchdog (amdgpu lockup_timeout, 2 s) kills if it runs longer; every view's rasterization, every
+	// pair-direction and every accumulation is a job of its own (ENTWURF 5, as the PatchMatch bands)
+	void Flush() { CL_CHECK(clFlush(queue)); }
+	cl_mem ImageOrDummy(cl_mem image, uint32_t idxImage) const { return image ? image : views[idxImage].image; }
 
 public:
 	const float weightRegularity; // a scalar regularity weight to balance between photo-consistency and regularization terms
@@ -201,6 +222,11 @@ public:
 	cl_program program = NULL;
 	cl_kernel kProjectMeshDepth = NULL, kProjectMeshFace = NULL, kProjectMeshOwners = NULL;
 	cl_kernel kComputeFaceNormal = NULL, kComputeSmoothnessGradient = NULL, kFaceHistogram = NULL, kReduceFaceAreasPair = NULL;
+	cl_kernel kCountOwners = NULL, kScanViewCounts = NULL, kCompactOwners = NULL, kSortOwnersTile = NULL;
+	cl_kernel kFaceDepth = NULL, kImageMeshWarp = NULL, kComputeWindowStats = NULL, kAccumulateFacePhoto = NULL;
+	cl_kernel kReduceBlockSums = NULL, kGatherVertexPhoto = NULL;
+	static constexpr size_t OwnerGroupSize = 256; // GROUP_SIZE of SceneRefineCL.cl
+	static constexpr uint32_t MaxTileBuckets = 4096; // MAX_TILE_BUCKETS of SceneRefineCL.cl
 	bool valid = false;
 	// device memory: the budget, what was allocated so far (never decreased, see the class note), a failed allocation
 	size_t budget = 0, allocated = 0;
@@ -217,6 +243,15 @@ public:
 	Buffer vertexFacesCont, vertexFacesSizes, vertexFacesPointers;
 	Buffer faceHist[2], faceAreas; // ListFaceAreas() scratch: two per-view face histograms and the reduced per-face areas
 	Buffer ownerBits; // per view, one bit per face set iff the face won at least one pixel (OwnerWords() words per view)
+	// the per-view owner lists of one evaluation (see CountOwners in SceneRefineCL.cl): the counts, the offsets
+	// (numViews+1, the last the total; mirrored in ownerOffsetsHost), the compacted list, the sort keys, the
+	// list sorted by tile; and the views' cameras at the current scale, and the tile grid of the sort
+	Buffer ownerCounts, ownerOffsets, ownerList, ownerKeys, ownerListSorted, cameras;
+	std::vector<uint32_t> ownerOffsetsHost;
+	int tileShiftX = 6, tileShiftY = 3;
+	// the per-face slots of the accumulation (3 floats per face, then 1 and 1), the per-vertex direction word of
+	// the current group and direction count
+	Buffer faceAcc, facePixels, faceFoot, dirWord, vertexCount;
 
 	// the next scale's images, prepared by PrefetchImages()' thread while this scale runs
 	HostViewsArr hostViews;
@@ -268,9 +303,12 @@ MeshRefineCL::~MeshRefineCL()
 	}
 	for (Buffer* b: {&vertices, &faces, &faceNormals, &projDepth, &mask, &dirBits, &imageAB, &gradSum, &depthA, &statsBlockSums, &terms,
 			&vertexVerticesCont, &vertexVerticesSizes, &vertexVerticesPointers, &vertBoundary,
-			&vertexFacesCont, &vertexFacesSizes, &vertexFacesPointers, &faceHist[0], &faceHist[1], &faceAreas, &ownerBits})
+			&vertexFacesCont, &vertexFacesSizes, &vertexFacesPointers, &faceHist[0], &faceHist[1], &faceAreas, &ownerBits,
+			&ownerCounts, &ownerOffsets, &ownerList, &ownerKeys, &ownerListSorted, &cameras, &faceAcc, &facePixels, &faceFoot, &dirWord, &vertexCount})
 		b->Release();
-	for (cl_kernel k: {kProjectMeshDepth, kProjectMeshFace, kProjectMeshOwners, kComputeFaceNormal, kComputeSmoothnessGradient, kFaceHistogram, kReduceFaceAreasPair})
+	for (cl_kernel k: {kProjectMeshDepth, kProjectMeshFace, kProjectMeshOwners, kComputeFaceNormal, kComputeSmoothnessGradient, kFaceHistogram, kReduceFaceAreasPair,
+			kCountOwners, kScanViewCounts, kCompactOwners, kSortOwnersTile, kFaceDepth, kImageMeshWarp, kComputeWindowStats, kAccumulateFacePhoto,
+			kReduceBlockSums, kGatherVertexPhoto})
 		if (k)
 			clReleaseKernel(k);
 	if (program)
@@ -300,7 +338,9 @@ bool MeshRefineCL::InitKernels()
 		queue = NULL;
 		return false;
 	}
-	program = dev->BuildProgram(String::FormatString("-cl-std=CL1.2 -DBORDER=%d", Refine::Border), kSceneRefineCL, "mesh refinement");
+	// the constants of SceneRefineCommon.h, the floats as exact hexadecimal literals
+	program = dev->BuildProgram(String::FormatString("-cl-std=CL1.2 -DBORDER=%d -DHALF_SIZE=%d -DMIN_WINDOW_COUNT=%d -DVAR_FLOOR=%af -DRELIABILITY_VAR_OFFSET=%af",
+		Refine::Border, Refine::HalfSize, Refine::MinWindowCount, (double)Refine::VarFloor, (double)Refine::ReliabilityVarOffset), kSceneRefineCL, "mesh refinement");
 	if (program == NULL)
 		return false;
 	kProjectMeshDepth = Kernel("ProjectMeshDepth");
@@ -310,6 +350,16 @@ bool MeshRefineCL::InitKernels()
 	kComputeSmoothnessGradient = Kernel("ComputeSmoothnessGradient");
 	kFaceHistogram = Kernel("FaceHistogram");
 	kReduceFaceAreasPair = Kernel("ReduceFaceAreasPair");
+	kCountOwners = Kernel("CountOwners");
+	kScanViewCounts = Kernel("ScanViewCounts");
+	kCompactOwners = Kernel("CompactOwners");
+	kSortOwnersTile = Kernel("SortOwnersTile");
+	kFaceDepth = Kernel("FaceDepth");
+	kImageMeshWarp = Kernel("ImageMeshWarp");
+	kComputeWindowStats = Kernel("ComputeWindowStats");
+	kAccumulateFacePhoto = Kernel("AccumulateFacePhoto");
+	kReduceBlockSums = Kernel("ReduceBlockSums");
+	kGatherVertexPhoto = Kernel("GatherVertexPhoto");
 	// the budget: the free memory now less what the depth-map workers leave unused (SceneDensify.cpp)
 	size_t freeDevice(0), totalDevice(0);
 	CL::DeviceMemory(dev->device, freeDevice, totalDevice);
@@ -390,17 +440,38 @@ cl_mem MeshRefineCL::CreateImage(const Image32F& image, const char* what)
 	return m;
 }
 
-// the arguments in order, then one work-item per item (groups of 64, the wave size of GCN)
+// the arguments in order
 template <typename... Args>
-void MeshRefineCL::Launch(cl_kernel kernel, size_t numItems, const Args&... args)
+void MeshRefineCL::SetArgs(cl_kernel kernel, const Args&... args)
 {
-	ASSERT(numItems > 0);
 	cl_uint idx(0);
 	const cl_int errs[] = {clSetKernelArg(kernel, idx++, sizeof(Args), &args)...};
 	for (const cl_int err: errs)
 		CL_CHECK(err);
+}
+template <typename... Args>
+void MeshRefineCL::Launch(cl_kernel kernel, size_t numItems, const Args&... args)
+{
+	ASSERT(numItems > 0);
+	SetArgs(kernel, args...);
 	const size_t local(64), global((numItems + local - 1) / local * local);
 	CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 1, NULL, &global, &local, 0, NULL, NULL));
+}
+template <typename... Args>
+void MeshRefineCL::LaunchGroups(cl_kernel kernel, size_t numGroups, const Args&... args)
+{
+	ASSERT(numGroups > 0);
+	SetArgs(kernel, args...);
+	const size_t local(OwnerGroupSize), global(numGroups * OwnerGroupSize);
+	CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 1, NULL, &global, &local, 0, NULL, NULL));
+}
+template <typename... Args>
+void MeshRefineCL::LaunchTiles(cl_kernel kernel, int width, int height, const Args&... args)
+{
+	ASSERT(width > 0 && height > 0);
+	SetArgs(kernel, args...);
+	const size_t local[2] = {16, 16}, global[2] = {((size_t)width + 15) / 16 * 16, ((size_t)height + 15) / 16 * 16};
+	CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 2, NULL, global, local, 0, NULL, NULL));
 }
 
 size_t MeshRefineCL::DeviceMemoryEstimate(unsigned nScales, float fScaleStep) const
@@ -568,6 +639,23 @@ bool MeshRefineCL::UploadImages()
 	const size_t maxBlocks(((size_t)maxSize.width + 15)/16 * (((size_t)maxSize.height + 15)/16));
 	if (!Ensure(statsBlockSums, sizeof(float)*2*maxBlocks*NumDirections(), "the window statistics"))
 		return false;
+	// the views' cameras at this scale (zeros for an invalid view, whose owner list is empty) and the tile grid
+	// of the owner sort: 64x8 pixel tiles, coarsened until the largest view has at most MaxTileBuckets
+	{
+		std::vector<ClCamera> clCameras(images.GetSize());
+		memset(clCameras.data(), 0, sizeof(ClCamera)*clCameras.size());
+		FOREACH(idxImage, images)
+			if (images[idxImage].IsValid() && views[idxImage].size.area() > 0)
+				clCameras[idxImage] = MakeCLCamera(images[idxImage].camera, views[idxImage].size);
+		if (!Upload(cameras, clCameras.data(), sizeof(ClCamera)*clCameras.size(), "the cameras"))
+			return false;
+	}
+	tileShiftX = 6; tileShiftY = 3;
+	const auto tileBuckets = [&]() {
+		return (((uint32_t)maxSize.width + (1u<<tileShiftX) - 1) >> tileShiftX) * (((uint32_t)maxSize.height + (1u<<tileShiftY) - 1) >> tileShiftY);
+	};
+	for (bool bX=true; tileBuckets() > MaxTileBuckets; bX=!bX)
+		++(bX ? tileShiftX : tileShiftY);
 	iteration = 0;
 	nScale = 0;
 	return true;
@@ -620,10 +708,26 @@ void MeshRefineCL::ListVertexFacesPost()
 		!upload(vertexFacesSizes, _vertexFacesSizes, "the vertex face counts") ||
 		!upload(vertexFacesPointers, _vertexFacesPointers, "the vertex face offsets"))
 		return;
+	// the evaluation buffers, sized here since this mesh is final for the scale: the terms and their host
+	// mirror, the per-face accumulators (20 bytes per face), the per-vertex direction words and counts, the
+	// per-view owner bits (every word of a valid view is rewritten by each rasterization, an invalid view's
+	// words stay clear) and the owner counts and offsets
 	const TermsLayout layout(numVertices);
-	if (!Ensure(terms, sizeof(float)*layout.size, "the terms"))
+	const size_t numFaces(scene.mesh.faces.GetSize()), numViews(images.GetSize());
+	if (!Ensure(terms, sizeof(float)*layout.size, "the terms") ||
+		!Ensure(faceAcc, sizeof(float)*3*numFaces, "the face accumulators") ||
+		!Ensure(facePixels, sizeof(float)*numFaces, "the face accumulators") ||
+		!Ensure(faceFoot, sizeof(float)*numFaces, "the face accumulators") ||
+		!Ensure(dirWord, sizeof(uint32_t)*numVertices, "the direction words") ||
+		!Ensure(vertexCount, sizeof(uint32_t)*numVertices, "the direction counts") ||
+		!Ensure(ownerBits, sizeof(uint32_t)*OwnerWords()*numViews, "the owner bits") ||
+		!Ensure(ownerCounts, sizeof(uint32_t)*numViews, "the owner counts") ||
+		!Ensure(ownerOffsets, sizeof(uint32_t)*(numViews+1), "the owner offsets"))
 		return;
+	const cl_uint zero(0);
+	CL_CHECK(clEnqueueFillBuffer(queue, ownerBits.mem, &zero, sizeof(zero), 0, sizeof(uint32_t)*OwnerWords()*numViews, 0, NULL, NULL));
 	termsHost.resize(layout.size);
+	ownerOffsetsHost.resize(numViews+1);
 }
 
 // upload the current vertices and rasterize the mesh into every view (MeshRefineCUDA::ListCameraFaces); the
@@ -665,6 +769,7 @@ void MeshRefineCL::ProjectMesh(const Camera& camera, const Image8U::Size& size, 
 		CL_CHECK(clEnqueueFillBuffer(queue, ownerBits.mem, &zero, sizeof(zero), sizeof(uint32_t)*numWords*idxImage, sizeof(uint32_t)*numWords, 0, NULL, NULL));
 		Launch(kProjectMeshOwners, numFaces, vertices.mem, faces.mem, view.faceMap.mem, ownerBits.mem, (cl_uint)(numWords*idxImage), cam, numFaces);
 	}
+	Flush();
 }
 
 // for each face the one projected area the preparation and the decimation both read
@@ -703,6 +808,7 @@ void MeshRefineCL::ListFaceAreas(Mesh::AreaArr& maxAreas)
 			histogram(idxImageA = pair.i, histA);
 		histogram(pair.j, histB);
 		Launch(kReduceFaceAreasPair, numFaces, histA, histB, faceAreas.mem, nFaces);
+		Flush();
 	}
 	CL_CHECK(clEnqueueReadBuffer(queue, faceAreas.mem, CL_TRUE, 0, sizeof(uint16_t)*numFaces, maxAreas.GetData(), 0, NULL, NULL));
 }
@@ -728,17 +834,187 @@ void MeshRefineCL::ComputeSmoothnessGradient(uint32_t numVertices)
 		vertBoundary.mem, terms.mem, (cl_uint)layout.bilap, (cl_uint)numVertices, (cl_uint)1);
 }
 
-// score mesh using photo-consistency (MeshRefineCUDA::ScoreMesh): so far only the terms that need no
-// image, the face normals and the two smoothness terms; the photometric evaluation is not ported yet
-bool MeshRefineCL::ScoreMesh(MeshRefineStep::Terms& /*out*/)
+// score mesh using photo-consistency and leave the raw per-vertex terms in `out`, pointing into termsHost
+// (MeshRefineCUDA::ScoreMesh); the caller's stepper (MeshRefineStep, SceneRefineCommon.h) combines them into a
+// step. The kernels are enqueued one by one on the in-order queue (no graphs in OpenCL); the evaluation has two
+// synchronizations, the owner offsets and the terms
+bool MeshRefineCL::ScoreMesh(MeshRefineStep::Terms& out)
 {
 	if (bFailed)
 		return false;
+	// rasterize the current vertices into every view and pack the owner bits it leaves into the per-view owner
+	// lists the accumulations run over: the views' counts and offsets, the offsets down, then the list, sized by
+	// the total, compacted and sorted by tile
+	ListCameraFaces(true);
+	if (bFailed)
+		return false;
+	const cl_uint numViews((cl_uint)images.GetSize());
+	const cl_uint numWords((cl_uint)OwnerWords());
+	LaunchGroups(kCountOwners, numViews, ownerBits.mem, ownerCounts.mem, numWords);
+	Launch(kScanViewCounts, 1, ownerCounts.mem, ownerOffsets.mem, numViews);
+	CL_CHECK(clEnqueueReadBuffer(queue, ownerOffsets.mem, CL_TRUE, 0, sizeof(uint32_t)*(numViews+1), ownerOffsetsHost.data(), 0, NULL, NULL));
+	const size_t numOwners(ownerOffsetsHost.back());
+	if (iteration == 0)
+		DEBUG_EXTRA("OpenCL mesh refinement: %u faces, %u owner list entries (%.2f per face) in %u views",
+			scene.mesh.faces.size(), (unsigned)numOwners, (double)numOwners/MAXF(scene.mesh.faces.size(), (FIndex)1), numViews);
+	if (numOwners > 0) {
+		// grown with a margin, as the lists move with the mesh
+		const size_t capacity(sizeof(uint32_t)*(numOwners + numOwners/4));
+		if (ownerList.size < sizeof(uint32_t)*numOwners &&
+			(!Ensure(ownerList, capacity, "the owner list") ||
+			 !Ensure(ownerKeys, capacity, "the owner sort keys") ||
+			 !Ensure(ownerListSorted, capacity, "the sorted owner list")))
+			return false;
+		LaunchGroups(kCompactOwners, numViews, ownerBits.mem, ownerOffsets.mem, ownerList.mem, numWords);
+		LaunchGroups(kSortOwnersTile, numViews, vertices.mem, faces.mem, cameras.mem, ownerOffsets.mem,
+			ownerList.mem, ownerKeys.mem, ownerListSorted.mem, (cl_int)tileShiftX, (cl_int)tileShiftY);
+	}
+	#ifdef _DEBUG
+	// the list must be exactly the set bits of every view, in face order, and the sorted list a permutation of
+	// it view by view
+	{
+		std::vector<uint32_t> bits(numWords*(size_t)numViews), list(numOwners), sorted(numOwners);
+		CL_CHECK(clEnqueueReadBuffer(queue, ownerBits.mem, CL_TRUE, 0, sizeof(uint32_t)*bits.size(), bits.data(), 0, NULL, NULL));
+		if (numOwners > 0) {
+			CL_CHECK(clEnqueueReadBuffer(queue, ownerList.mem, CL_TRUE, 0, sizeof(uint32_t)*numOwners, list.data(), 0, NULL, NULL));
+			CL_CHECK(clEnqueueReadBuffer(queue, ownerListSorted.mem, CL_TRUE, 0, sizeof(uint32_t)*numOwners, sorted.data(), 0, NULL, NULL));
+		}
+		for (uint32_t v=0; v<numViews; ++v) {
+			uint32_t n(ownerOffsetsHost[v]);
+			for (size_t w=0; w<numWords; ++w)
+				for (uint32_t b=0; b<32; ++b)
+					if ((bits[numWords*v+w] >> b) & 1u)
+						ASSERT(list[n++] == (uint32_t)(w*32+b));
+			ASSERT(n == ownerOffsetsHost[v+1]);
+			std::vector<uint32_t> perm(sorted.begin()+ownerOffsetsHost[v], sorted.begin()+n);
+			std::sort(perm.begin(), perm.end());
+			ASSERT(std::equal(perm.begin(), perm.end(), list.begin()+ownerOffsetsHost[v]));
+		}
+	}
+	#endif
+	// the terms that need nothing else: the face normals and the two smoothness terms
 	ComputeNormalFaces();
-	ComputeSmoothnessGradient(scene.mesh.vertices.GetSize());
-	CL_CHECK(clFinish(queue));
-	VERBOSE("error: the photometric evaluation of the OpenCL mesh refinement is not implemented yet");
-	return false;
+	const VIndex numVertices(scene.mesh.vertices.GetSize());
+	const TermsLayout layout(numVertices);
+	ComputeSmoothnessGradient(numVertices);
+	if (bFailed)
+		return false;
+
+	// clear this evaluation's accumulators: the per-vertex direction counts and the per-face slots (0, and the
+	// FLT_MAX the footprint mins start from)
+	const FIndex numFaces(scene.mesh.faces.GetSize());
+	const cl_uint zero(0);
+	const float maxFloat(FLT_MAX);
+	CL_CHECK(clEnqueueFillBuffer(queue, vertexCount.mem, &zero, sizeof(zero), 0, sizeof(uint32_t)*numVertices, 0, NULL, NULL));
+	CL_CHECK(clEnqueueFillBuffer(queue, faceAcc.mem, &zero, sizeof(zero), 0, sizeof(float)*3*numFaces, 0, NULL, NULL));
+	CL_CHECK(clEnqueueFillBuffer(queue, facePixels.mem, &zero, sizeof(zero), 0, sizeof(float)*numFaces, 0, NULL, NULL));
+	CL_CHECK(clEnqueueFillBuffer(queue, faceFoot.mem, &maxFloat, sizeof(maxFloat), 0, sizeof(float)*numFaces, 0, NULL, NULL));
+
+	// this evaluation's pair-directions, grouped by reference view (in pair order inside a view): each view's
+	// directions add their terms into its per-pixel sums, which are then accumulated into its faces once (by 32
+	// directions at most, one bit each)
+	std::vector<PairIdx> directions;
+	directions.reserve(pairs.size()*(nAlternatePair == 0 ? 2 : 1));
+	FOREACHPTR(pPair, pairs) {
+		ASSERT(pPair->i < pPair->j);
+		switch (nAlternatePair) {
+		case 1:
+			directions.emplace_back(iteration%2 ? PairIdx(pPair->j,pPair->i) : PairIdx(pPair->i,pPair->j));
+			break;
+		case 2:
+			directions.emplace_back(pPair->i, pPair->j);
+			break;
+		case 3:
+			directions.emplace_back(pPair->j, pPair->i);
+			break;
+		default:
+			directions.emplace_back(pPair->i, pPair->j);
+			directions.emplace_back(pPair->j, pPair->i);
+		}
+	}
+	std::stable_sort(directions.begin(), directions.end(), [](const PairIdx& a, const PairIdx& b) { return a.i < b.i; });
+	uint32_t numSlots(0);
+	for (size_t d=0; d<directions.size(); ) {
+		const uint32_t idxImageA(directions[d].i);
+		const View& viewA = views[idxImageA];
+		const size_t area((size_t)viewA.size.area());
+		CL_CHECK(clEnqueueFillBuffer(queue, gradSum.mem, &zero, sizeof(zero), 0, sizeof(float)*area, 0, NULL, NULL));
+		CL_CHECK(clEnqueueFillBuffer(queue, dirBits.mem, &zero, sizeof(zero), 0, sizeof(uint32_t)*area, 0, NULL, NULL));
+		CL_CHECK(clEnqueueFillBuffer(queue, dirWord.mem, &zero, sizeof(zero), 0, sizeof(uint32_t)*numVertices, 0, NULL, NULL));
+		Launch(kFaceDepth, area, vertices.mem, faces.mem, viewA.faceMap.mem, depthA.mem, MakeCLCamera(images[idxImageA].camera, viewA.size));
+		for (uint32_t bit=0; bit<32 && d<directions.size() && directions[d].i == idxImageA; ++bit, ++d)
+			ProcessPair(idxImageA, directions[d].j, numSlots, 1u << bit);
+		AccumulateView(idxImageA);
+	}
+	LaunchGroups(kReduceBlockSums, 1, statsBlockSums.mem, (cl_uint)numSlots, terms.mem, (cl_uint)layout.sums);
+	Launch(kGatherVertexPhoto, numVertices, faces.mem, faceNormals.mem, vertexFacesCont.mem, vertexFacesSizes.mem, vertexFacesPointers.mem,
+		faceAcc.mem, facePixels.mem, faceFoot.mem, vertexCount.mem, terms.mem,
+		(cl_uint)layout.photoGrad, (cl_uint)layout.photoCount, (cl_uint)layout.footprint, (cl_uint)numVertices);
+	CL_CHECK(clEnqueueReadBuffer(queue, terms.mem, CL_TRUE, 0, sizeof(float)*layout.size, termsHost.data(), 0, NULL, NULL));
+
+	// S = sumRZ/sumR, the reliability-weighted mean of (1-ZNCC); sumR == 0 means no pair-direction contributed a
+	// single masked pixel: S is left negative and the caller fails the refinement, like MeshRefine::ScoreMesh
+	const float sumR(termsHost[layout.sums]), sumRZ(termsHost[layout.sums+1]);
+	if (sumR > 0) {
+		S = sumRZ/sumR;
+		ASSERT(S >= 0 && S <= 2);
+	} else {
+		S = -1.f;
+	}
+	out.photoGrad = (const MeshRefineStep::Grad*)(termsHost.data() + layout.photoGrad);
+	out.photoCount = termsHost.data() + layout.photoCount;
+	out.footprint = termsHost.data() + layout.footprint;
+	out.lap = (const MeshRefineStep::Grad*)(termsHost.data() + layout.lap);
+	out.bilap = (const MeshRefineStep::Grad*)(termsHost.data() + layout.bilap);
+	out.S = S;
+	out.numVertices = numVertices;
+	return true;
+}
+
+// one pair-direction: image B warped into A through the mesh, then the masked window statistics, the rejection
+// gates, ZNCC and its derivative and the per-pixel photometric term into A's per-pixel sums
+// (MeshRefineCUDA::ProcessPair); numSlots advances by the work-groups whose partials were written
+void MeshRefineCL::ProcessPair(uint32_t idxImageA, uint32_t idxImageB, uint32_t& numSlots, uint32_t dirBit)
+{
+	const Image& imageDataA = images[idxImageA];
+	const Image& imageDataB = images[idxImageB];
+	ASSERT(imageDataA.IsValid() && imageDataB.IsValid());
+	const View& viewA = views[idxImageA];
+	const View& viewB = views[idxImageB];
+	const ClCamera camA(MakeCLCamera(imageDataA.camera, viewA.size));
+	const ClCamera camB(MakeCLCamera(imageDataB.camera, viewB.size));
+	const size_t area((size_t)viewA.size.area());
+	// a missing keep-mask is passed as some valid buffer and never read
+	Launch(kImageMeshWarp, area, vertices.mem, faces.mem, depthA.mem, viewB.faceMap.mem,
+		viewA.keepMaskValid ? viewA.keepMask.mem : mask.mem, viewB.keepMaskValid ? viewB.keepMask.mem : mask.mem,
+		(cl_int)viewA.keepMaskValid, (cl_int)viewB.keepMaskValid,
+		mask.mem, imageAB.mem, camA, camB, viewB.image);
+	// mode 1 and 3 sample image B itself and have no stencil images: B's image is passed in their place, unread
+	const float RegularizationScale((float)((REAL)(imageDataA.avgDepth*imageDataB.avgDepth)/(imageDataA.camera.GetFocalLength()*imageDataB.camera.GetFocalLength())));
+	LaunchTiles(kComputeWindowStats, viewA.size.width, viewA.size.height,
+		mask.mem, gradSum.mem, dirBits.mem, (cl_uint)dirBit, statsBlockSums.mem, (cl_uint)(2*numSlots),
+		viewA.image, imageAB.mem, faceNormals.mem, viewA.faceMap.mem, depthA.mem, camA, camB,
+		viewB.image, ImageOrDummy(viewB.imageGrad[0], idxImageB), ImageOrDummy(viewB.imageGrad[1], idxImageB),
+		(cl_int)OPTREFINE::nImageGradient, RegularizationScale,
+		(float)OPTREFINE::fGateMeanDiff, (float)OPTREFINE::fGateVarRatio);
+	const uint32_t numGroups((uint32_t)(((viewA.size.width + 15)/16) * ((viewA.size.height + 15)/16)));
+	ASSERT(statsBlockSums.size >= sizeof(float)*2*(numSlots + numGroups));
+	numSlots += numGroups;
+	Flush();
+}
+
+// the atomic-free accumulation over the faces view A owns, in tile order (see AccumulateFacePhoto in
+// SceneRefineCL.cl), once after all of A's pair-directions of a group
+void MeshRefineCL::AccumulateView(uint32_t idxImageA)
+{
+	const uint32_t off(ownerOffsetsHost[idxImageA]), numOwners(ownerOffsetsHost[idxImageA+1] - off);
+	if (numOwners == 0)
+		return;
+	const View& viewA = views[idxImageA];
+	Launch(kAccumulateFacePhoto, numOwners, vertices.mem, faces.mem, ownerListSorted.mem, (cl_uint)off, (cl_uint)numOwners,
+		viewA.faceMap.mem, gradSum.mem, dirBits.mem, faceAcc.mem, facePixels.mem, faceFoot.mem,
+		dirWord.mem, vertexCount.mem, MakeCLCamera(images[idxImageA].camera, viewA.size));
+	Flush();
 }
 /*----------------------------------------------------------------*/
 
@@ -748,7 +1024,7 @@ bool MeshRefineCL::ScoreMesh(MeshRefineStep::Terms& /*out*/)
 
 // optimize mesh using photo-consistency: the OpenCL twin of Scene::RefineMeshCUDA (SceneRefineCUDA.cpp), the
 // same validation and loop; false (reported) if the device is missing, the refinement does not fit its memory or
-// a step is not ported yet, and the caller falls back to the CPU
+// asks for what the port does not do (planar-vertex removal), and the caller falls back to the CPU
 bool Scene::RefineMeshCL(unsigned nResolutionLevel, unsigned nMinResolution, unsigned nMaxViews,
 						 float fDecimateMesh, unsigned nCloseHoles, unsigned nEnsureEdgeSize, unsigned nMaxFaceArea,
 						 unsigned nScales, float fScaleStep, unsigned nAlternatePair, float fRegularityWeight, float fRatioRigidityElasticity,
@@ -908,6 +1184,8 @@ bool Scene::RefineMeshCL(unsigned nResolutionLevel, unsigned nMinResolution, uns
 		if (refine.Failed())
 			return false;
 	}
+	DEBUG_EXTRA("OpenCL mesh refinement: %.2f GB of device memory allocated, %.2f GB available",
+		(double)refine.DeviceMemoryAllocated()/(1024*1024*1024), (double)refine.DeviceMemoryBudget()/(1024*1024*1024));
 	return true;
 } // RefineMeshCL
 /*----------------------------------------------------------------*/

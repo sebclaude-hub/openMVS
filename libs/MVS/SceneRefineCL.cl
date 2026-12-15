@@ -39,20 +39,39 @@
 // rounds correctly (its defaults) are correctly rounded here too (div_cr, sqrt_cr): the device reports no
 // correctly rounded single precision division.
 //
-// So far: the rasterization of the mesh into the views (ProjectMeshDepth/Face/Owners), the face normals, the
-// Laplacian and bi-Laplacian of the vertices, and the per-face areas of the rasterized views (FaceHistogram,
-// ReduceFaceAreasPair); the photometric evaluation is not ported yet (SceneRefineCL.cpp refuses the
-// refinement before it needs it).
+// The kernels in the order of one evaluation: the rasterization of the mesh into the views
+// (ProjectMeshDepth/Face/Owners), the per-view owner lists (CountOwners, ScanViewCounts, CompactOwners,
+// SortOwnersTile), the reference view's depth map (FaceDepth), per pair-direction the warp of image B into A
+// (ImageMeshWarp) and the window statistics with the per-pixel photometric term (ComputeWindowStats), per
+// reference view the atomic-free accumulation over its faces (AccumulateFacePhoto), and once per evaluation
+// the reduction of the reliability sums (ReduceBlockSums) and the per-vertex gather (GatherVertexPhoto); the
+// face normals, the Laplacian and bi-Laplacian, and the per-face areas of the preparation (FaceHistogram,
+// ReduceFaceAreasPair). Where CUDA uses 64-bit atomics or warp primitives this port uses 32-bit atomics and
+// local memory, with the same results (see each kernel).
 //
-// Build options: BORDER (Refine::Border, the margin of the views no face is rasterized into), set by the host.
+// Build options set by the host (SceneRefineCL.cpp, from SceneRefineCommon.h, so the constants cannot drift):
+//   BORDER, HALF_SIZE (Refine::Border, Refine::HalfSize), MIN_WINDOW_COUNT, VAR_FLOOR, RELIABILITY_VAR_OFFSET
+// Optional:
+//   -DHW_FILTER=1 (default) image B sampled with the hardware bilinear filter like CUDA's tex2D; -DHW_FILTER=0 the
+//                 software bilinear interpolation (the checks against the CPU, ENTWURF 10.14 Nr. 3)
+// Build options (negative tests only, never in production):
+//   -DGEGENPROBE_RASTER=1 ProjectMeshFace takes the largest face id instead of the smallest
+//   -DGEGENPROBE_REFINE=1 ComputeWindowStats flips the sign of the per-pixel photometric term
 
 #pragma OPENCL FP_CONTRACT OFF
 
 #define NO_ID 0xFFFFFFFFu
 
-#ifndef BORDER
-#error "BORDER (Refine::Border) has to be defined by the host"
+#if !defined(BORDER) || !defined(HALF_SIZE) || !defined(MIN_WINDOW_COUNT) || !defined(VAR_FLOOR) || !defined(RELIABILITY_VAR_OFFSET)
+#error "BORDER, HALF_SIZE, MIN_WINDOW_COUNT, VAR_FLOOR and RELIABILITY_VAR_OFFSET have to be defined by the host"
 #endif
+#ifndef HW_FILTER
+#define HW_FILTER 1
+#endif
+#ifndef GEGENPROBE_REFINE
+#define GEGENPROBE_REFINE 0
+#endif
+#define WINDOW_AREA ((2*HALF_SIZE+1)*(2*HALF_SIZE+1))
 
 // a pinhole view at the current scale (ClCamera of SceneRefineCL.cpp, passed by value): the intrinsics in
 // pixels, the rotation world -> camera (row-major) and the centre, the size of the view in pixels
@@ -82,6 +101,46 @@ inline float sqrt_cr(const float x)
 inline float3 Div3(const float3 v, const float s)
 {
 	return (float3)(div_cr(v.x, s), div_cr(v.y, s), div_cr(v.z, s));
+}
+
+inline float Dot3(const float3 a, const float3 b)
+{
+	return (a.x*b.x + a.y*b.y) + a.z*b.z;
+}
+
+// R*v and R^T*v of a view's rotation (CUDA's Eigen products: the terms of a row in order)
+inline float3 RotateW2C(const Camera* cam, const float3 v)
+{
+	return (float3)((cam->R[0]*v.x + cam->R[1]*v.y) + cam->R[2]*v.z,
+		(cam->R[3]*v.x + cam->R[4]*v.y) + cam->R[5]*v.z,
+		(cam->R[6]*v.x + cam->R[7]*v.y) + cam->R[8]*v.z);
+}
+inline float3 RotateC2W(const Camera* cam, const float3 v)
+{
+	return (float3)((cam->R[0]*v.x + cam->R[3]*v.y) + cam->R[6]*v.z,
+		(cam->R[1]*v.x + cam->R[4]*v.y) + cam->R[7]*v.z,
+		(cam->R[2]*v.x + cam->R[5]*v.y) + cam->R[8]*v.z);
+}
+// Pose::TransformPointW2C/C2W
+inline float3 TransformW2C(const Camera* cam, const float3 X)
+{
+	return RotateW2C(cam, X - (float3)(cam->C[0], cam->C[1], cam->C[2]));
+}
+inline float3 TransformC2W(const Camera* cam, const float3 X)
+{
+	return RotateC2W(cam, X) + (float3)(cam->C[0], cam->C[1], cam->C[2]);
+}
+// Pinhole::Ray: the camera-space ray of pixel (x,y) at depth 1
+inline float3 PixelRay(const Camera* cam, const float x, const float y)
+{
+	return (float3)(div_cr(x - cam->cx, cam->fx), div_cr(y - cam->cy, cam->fy), 1.f);
+}
+// Pinhole::Project of a camera-space point (true iff in front of the camera; the pixel is computed anyway)
+inline bool ProjectPoint(const Camera* cam, const float3 Xc, float2* x)
+{
+	const float invZ = div_cr(1.f, Xc.z);
+	*x = (float2)(cam->fx*(Xc.x*invZ) + cam->cx, cam->fy*(Xc.y*invZ) + cam->cy);
+	return Xc.z > 0.f;
 }
 
 
@@ -262,6 +321,664 @@ __kernel void ProjectMeshOwners(
 			}
 		}
 	}
+}
+
+
+// the depth the rasterizer gave pixel (ix,iy) of the face that won it (CUDA's pixelDepth): the same projection
+// and PixelBary in the same program, so the identical number; 0 should the face not cover the pixel (it does
+// whenever the face map names it there)
+inline float PixelDepth(__global const float* restrict vertices, __global const uint* restrict faces,
+	const uint idxFace, const Camera* cam, const int ix, const int iy)
+{
+	ProjectedFace pf;
+	float nb0, nb1, nb2, depth;
+	if (!ProjectFace(vertices, vload3(idxFace, faces), cam, &pf) || !PixelBary(ix, iy, &pf, &nb0, &nb1, &nb2, &depth))
+		return 0.f;
+	return depth;
+}
+
+
+// O W N E R   L I S T S ///////////////////////////////////////////
+
+// The dense per-view lists of the faces whose owner bit is set, built once per evaluation after every view is
+// rasterized (CUDA's kernelCountOwners/ScanViewCounts/CompactOwners/SortOwnersTile): CountOwners (one work-group
+// per view) popcounts the view's words, ScanViewCounts (one work-item) prefix-sums the counts into the views'
+// offsets into one packed list (numViews+1 entries, the last the total the host sizes the list by),
+// CompactOwners (one work-group per view) writes the face ids in face order and SortOwnersTile reorders every
+// view's slice by the image tile the face's box starts in. The accumulation then runs one work-item per face its
+// reference view owns. The list order does not touch the result: a face folds its own pixels, in raster order,
+// into its own slots. All integer, so the scans may run in any order (CUDA's warp shuffles become local memory).
+
+#define GROUP_SIZE 256 // the work-group size of the owner-list kernels (set by the host as well)
+#define MAX_TILE_BUCKETS 4096 // the most tiles of a view the host chooses (MeshRefineCL::UploadImages)
+
+// exclusive prefix sum of one value per work-item over the work-group of GROUP_SIZE: the work-item's exclusive
+// prefix, and the group total in *total; scratch is GROUP_SIZE words of local memory, free when this returns
+inline uint GroupScanExclusive(const uint v, uint* total, __local uint* scratch)
+{
+	const uint lid = get_local_id(0);
+	scratch[lid] = v;
+	barrier(CLK_LOCAL_MEM_FENCE);
+	for (uint d = 1; d < GROUP_SIZE; d <<= 1) {
+		const uint t = lid >= d ? scratch[lid - d] : 0u;
+		barrier(CLK_LOCAL_MEM_FENCE);
+		scratch[lid] += t;
+		barrier(CLK_LOCAL_MEM_FENCE);
+	}
+	const uint incl = scratch[lid];
+	*total = scratch[GROUP_SIZE - 1];
+	barrier(CLK_LOCAL_MEM_FENCE);
+	return incl - v;
+}
+
+__kernel __attribute__((reqd_work_group_size(GROUP_SIZE, 1, 1)))
+void CountOwners(
+	__global const uint* restrict ownerBits, // numWords per view, view-major
+	__global uint* restrict counts, // 1 per view
+	const uint numWords)
+{
+	__local uint scratch[GROUP_SIZE];
+	__global const uint* words = ownerBits + (size_t)get_group_id(0) * numWords;
+	uint n = 0;
+	for (uint w = get_local_id(0); w < numWords; w += GROUP_SIZE)
+		n += popcount(words[w]);
+	uint total;
+	GroupScanExclusive(n, &total, scratch);
+	if (get_local_id(0) == 0)
+		counts[get_group_id(0)] = total;
+}
+
+__kernel void ScanViewCounts(
+	__global const uint* restrict counts,
+	__global uint* restrict offsets, // numViews+1: the exclusive prefix sum of counts, then the total
+	const uint numViews)
+{
+	if (get_global_id(0) != 0)
+		return;
+	uint running = 0;
+	for (uint i = 0; i < numViews; ++i) {
+		offsets[i] = running;
+		running += counts[i];
+	}
+	offsets[numViews] = running;
+}
+
+__kernel __attribute__((reqd_work_group_size(GROUP_SIZE, 1, 1)))
+void CompactOwners(
+	__global const uint* restrict ownerBits,
+	__global const uint* restrict offsets,
+	__global uint* restrict ownerList, // offsets[numViews] entries: every view's owner faces, in face order
+	const uint numWords)
+{
+	__local uint scratch[GROUP_SIZE];
+	__global const uint* words = ownerBits + (size_t)get_group_id(0) * numWords;
+	__global uint* list = ownerList + offsets[get_group_id(0)];
+	uint running = 0;
+	for (uint base = 0; base < numWords; base += GROUP_SIZE) {
+		const uint w = base + get_local_id(0);
+		uint bits = w < numWords ? words[w] : 0u;
+		uint total;
+		uint pos = running + GroupScanExclusive(popcount(bits), &total, scratch);
+		while (bits) {
+			const uint lowest = bits & (0u - bits);
+			list[pos++] = w*32u + (31u - clz(lowest));
+			bits ^= lowest;
+		}
+		running += total;
+	}
+}
+
+__kernel __attribute__((reqd_work_group_size(GROUP_SIZE, 1, 1)))
+void SortOwnersTile(
+	__global const float* restrict vertices,
+	__global const uint* restrict faces,
+	__global const Camera* restrict cameras, // one per view
+	__global const uint* restrict offsets,
+	__global const uint* restrict listIn,
+	__global uint* restrict keys, // scratch, one per list entry
+	__global uint* restrict listOut,
+	const int tileShiftX, const int tileShiftY)
+{
+	__local uint hist[MAX_TILE_BUCKETS];
+	__local uint scratch[GROUP_SIZE];
+	const uint view = get_group_id(0), lid = get_local_id(0);
+	const Camera cam = cameras[view];
+	const uint off = offsets[view], n = offsets[view+1] - off;
+	const int tilesX = (cam.width + (1 << tileShiftX) - 1) >> tileShiftX;
+	const int numBuckets = tilesX * ((cam.height + (1 << tileShiftY) - 1) >> tileShiftY);
+	for (int b = lid; b < MAX_TILE_BUCKETS; b += GROUP_SIZE)
+		hist[b] = 0;
+	barrier(CLK_LOCAL_MEM_FENCE);
+	for (uint i = lid; i < n; i += GROUP_SIZE) {
+		const uint idxFace = listIn[off + i];
+		ProjectedFace pf;
+		int ixMin = 0, ixMax = -1, iyMin = 0, iyMax = -1;
+		// it owns a pixel of this view, so the projection succeeds (tile 0 otherwise, harmless)
+		if (!ProjectFace(vertices, vload3(idxFace, faces), &cam, &pf) || !FaceBBox(&pf, &cam, &ixMin, &ixMax, &iyMin, &iyMax))
+			ixMin = iyMin = 0;
+		const uint key = (uint)min((iyMin >> tileShiftY) * tilesX + (ixMin >> tileShiftX), numBuckets - 1);
+		keys[off + i] = key;
+		atomic_inc(&hist[key]);
+	}
+	barrier(CLK_LOCAL_MEM_FENCE);
+	// exclusive scan of the buckets: each work-item sums a run of consecutive buckets, the runs are scanned,
+	// then each run turned into its buckets' first positions
+	#define RUN (MAX_TILE_BUCKETS / GROUP_SIZE)
+	uint run = 0;
+	for (uint k = 0; k < RUN; ++k)
+		run += hist[lid*RUN + k];
+	uint total;
+	uint pos = GroupScanExclusive(run, &total, scratch);
+	for (uint k = 0; k < RUN; ++k) {
+		const uint c = hist[lid*RUN + k];
+		hist[lid*RUN + k] = pos;
+		pos += c;
+	}
+	#undef RUN
+	barrier(CLK_LOCAL_MEM_FENCE);
+	for (uint i = lid; i < n; i += GROUP_SIZE) {
+		const uint p = atomic_inc(&hist[keys[off + i]]);
+		listOut[off + p] = listIn[off + i];
+	}
+}
+
+
+// P H O T O M E T R I C   E V A L U A T I O N /////////////////////
+
+// FaceDepth: one work-item per pixel, once per accumulation group: the reference view's depth map (0 where
+// uncovered) recomputed from its face map, for its pair-directions' warps and window statistics
+__kernel void FaceDepth(
+	__global const float* restrict vertices,
+	__global const uint* restrict faces,
+	__global const uint* restrict faceMap,
+	__global float* restrict depthMap,
+	const Camera cam)
+{
+	const int pixIdx = get_global_id(0);
+	if (pixIdx >= cam.width*cam.height)
+		return;
+	const uint idxFace = faceMap[pixIdx];
+	depthMap[pixIdx] = idxFace == NO_ID ? 0.f : PixelDepth(vertices, faces, idxFace, &cam, pixIdx % cam.width, pixIdx / cam.width);
+}
+
+// the images are sampled with texel centres at integer+0.5 (CUDA's tex2D with non-normalised coordinates), the
+// CPU's TImage::sample at integers: the callers add 0.5
+#if HW_FILTER
+__constant sampler_t linearSampler = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_LINEAR;
+#define SAMPLE(img, sx, sy) read_imagef(img, linearSampler, (float2)((sx), (sy))).x
+#else
+// bilinear interpolation in software, the texel indices clamped to the view like the hardware's
+// CLK_ADDRESS_CLAMP_TO_EDGE (PatchMatchCL.cl's Bilinear)
+inline float Bilinear(__read_only image2d_t img, const float x, const float y)
+{
+	const int w = get_image_width(img), h = get_image_height(img);
+	float xb = x - 0.5f, yb = y - 0.5f;
+	xb = xb > -1.f ? (xb < (float)w ? xb : (float)w) : -1.f;
+	yb = yb > -1.f ? (yb < (float)h ? yb : (float)h) : -1.f;
+	const float x0f = floor(xb), y0f = floor(yb);
+	const float a = xb - x0f, b = yb - y0f;
+	const int x0 = (int)x0f, y0 = (int)y0f;
+	const int i0 = clamp(x0, 0, w - 1), i1 = clamp(x0 + 1, 0, w - 1);
+	const int j0 = clamp(y0, 0, h - 1), j1 = clamp(y0 + 1, 0, h - 1);
+	const float t00 = read_imagef(img, (int2)(i0, j0)).x, t10 = read_imagef(img, (int2)(i1, j0)).x;
+	const float t01 = read_imagef(img, (int2)(i0, j1)).x, t11 = read_imagef(img, (int2)(i1, j1)).x;
+	const float top = (1.f - a) * t00 + a * t10;
+	const float bottom = (1.f - a) * t01 + a * t11;
+	return (1.f - b) * top + b * bottom;
+}
+#define SAMPLE(img, sx, sy) Bilinear(img, (sx), (sy))
+#endif
+
+// ImageMeshWarp: one work-item per pixel of A, image B warped into A through the mesh, and the mask of the
+// pixels that made it (the CPU's MeshRefine::ImageMeshWarp, CUDA's kernelImageMeshWarp). A rejected pixel stays 0
+// like the CPU's zero-filled imageAB: ComputeWindowStats masks it out of every window sum
+__kernel void ImageMeshWarp(
+	__global const float* restrict vertices,
+	__global const uint* restrict faces,
+	__global const float* restrict depthMapA,
+	__global const uint* restrict faceMapB,
+	__global const uchar* restrict keepA, // per-pixel keep-mask of image A, only read if hasKeepA
+	__global const uchar* restrict keepB, // per-pixel keep-mask of image B, only read if hasKeepB
+	const int hasKeepA, const int hasKeepB,
+	__global uchar* restrict mask,
+	__global float* restrict imageAB,
+	const Camera camA,
+	const Camera camB,
+	__read_only image2d_t imageB)
+{
+	const int pixIdx = get_global_id(0);
+	if (pixIdx >= camA.width*camA.height)
+		return;
+	const int x = pixIdx % camA.width, y = pixIdx / camA.width;
+	float convergePix = 0.f;
+	uchar convergeMask = 0;
+	// a masked-out pixel of A never seeds a sample
+	const float depthA = depthMapA[pixIdx];
+	if ((!hasKeepA || keepA[pixIdx]) && depthA > 0.f) {
+		const float3 Xw = TransformC2W(&camA, PixelRay(&camA, (float)x, (float)y) * depthA);
+		const float3 XcB = TransformW2C(&camB, Xw);
+		const float pz = XcB.z;
+		float2 projB;
+		if (ProjectPoint(&camB, XcB, &projB)) {
+			const float xB = projB.x, yB = projB.y;
+			// the B-side border rule shared with the CPU (MeshRefine::IsDepthSimilar): the rounded tap read
+			// below must lie inside the BORDER margin, tested in float before the int conversion
+			if (xB >= (float)BORDER && yB >= (float)BORDER &&
+				xB < (float)(camB.width - BORDER - 1) && yB < (float)(camB.height - BORDER - 1)) {
+				const int ixB = (int)floor(xB), iyB = (int)floor(yB);
+				const int k = (xB - (float)ixB >= 0.5f ? 1 : 0) + (yB - (float)iyB >= 0.5f ? 2 : 0);
+				const int tapX = ixB + (k & 1), tapY = iyB + (k >> 1);
+				const int tapIdxB = tapY*camB.width + tapX;
+				const uint idxFaceB = faceMapB[tapIdxB];
+				// the same rounded tap gates the B-side keep-mask
+				if (idxFaceB != NO_ID &&
+					PixelDepth(vertices, faces, idxFaceB, &camB, tapX, tapY)*1.0002f >= pz &&
+					(!hasKeepB || keepB[tapIdxB])) {
+					convergePix = SAMPLE(imageB, xB + 0.5f, yB + 0.5f);
+					convergeMask = 1;
+				}
+			}
+		}
+	}
+	imageAB[pixIdx] = convergePix;
+	mask[pixIdx] = convergeMask;
+}
+
+
+// the window statistics of SceneRefineCommon.h (Refine::WindowStatsFromSums, ZnccAndDerivative,
+// ZnccReliability), expression for expression, the divisions and the square root correctly rounded
+typedef struct {
+	float muA, muB; // window means
+	float varA, varB; // window variances, floored at VAR_FLOOR
+	float cov; // window covariance
+} WindowStats;
+
+inline float ZnccReliability(const float varA, const float varB)
+{
+	const float minVar = varA < varB ? varA : varB;
+	return div_cr(minVar, minVar + RELIABILITY_VAR_OFFSET);
+}
+
+inline bool WindowStatsFromSums(const float n, const float sA, const float sB, const float sAA, const float sBB, const float sAB,
+	const float gateMeanDiff, const float gateVarRatio, WindowStats* s)
+{
+	if (n < (float)MIN_WINDOW_COUNT)
+		return false;
+	const float invN = div_cr(1.f, n);
+	s->muA = sA*invN;
+	s->muB = sB*invN;
+	const float vA = sAA*invN - s->muA*s->muA, vB = sBB*invN - s->muB*s->muB;
+	s->varA = vA > VAR_FLOOR ? vA : VAR_FLOOR;
+	s->varB = vB > VAR_FLOOR ? vB : VAR_FLOOR;
+	const float meanDiff = s->muA > s->muB ? s->muA - s->muB : s->muB - s->muA;
+	if (gateMeanDiff > 0.f && meanDiff > gateMeanDiff)
+		return false;
+	if (gateVarRatio > 0.f && (s->varA > gateVarRatio*s->varB || s->varB > gateVarRatio*s->varA))
+		return false;
+	s->cov = sAB*invN - s->muA*s->muB;
+	return true;
+}
+
+inline void ZnccAndDerivative(const WindowStats* s, const float n, const float pixA, const float pixB,
+	float* zncc, float* dzncc, float* conf)
+{
+	const float invSqrtVAVB = div_cr(1.f, sqrt_cr(s->varA*s->varB));
+	*zncc = s->cov*invSqrtVAVB;
+	const float dZ = (pixA - s->muA)*invSqrtVAVB - div_cr((*zncc)*(pixB - s->muB), s->varB);
+	*conf = ZnccReliability(s->varA, s->varB);
+	*dzncc = -(*conf)*dZ*div_cr((float)WINDOW_AREA, n);
+}
+
+// one texel of an image, 0 outside it (the CPU's MeshRefine::BilinearGradient convention)
+inline float TexelOrZero(__read_only image2d_t img, const int x, const int y)
+{
+	if (x < 0 || x >= get_image_width(img) || y < 0 || y >= get_image_height(img))
+		return 0.f;
+	return read_imagef(img, (int2)(x, y)).x;
+}
+
+// the per-pixel half of the photometric gradient (CUDA's computePhotoPixel): g, the scalar the covering face's
+// three corners share before their barycentrics; false if the surface is seen at a grazing angle. gradMode is
+// OPTREFINE::nImageGradient: image B differenced directly (1 central, 3 derivative of the bilinear interpolant),
+// or the precomputed stencil images (0, 2)
+inline bool ComputePhotoPixel(const int x, const int y, const float depth, const float3 normal, const float dz,
+	const Camera* camA, const Camera* camB,
+	__read_only image2d_t imageB, __read_only image2d_t gradXB, __read_only image2d_t gradYB,
+	const int gradMode, const float regScale, float* g)
+{
+	// view direction in world space (normalized like Eigen's normalized(); never zero, its z is 1 before rotation)
+	const float3 camRay = PixelRay(camA, (float)x, (float)y);
+	const float3 worldDir = RotateC2W(camA, camRay);
+	const float3 viewDir = Div3(worldDir, sqrt_cr(Dot3(worldDir, worldDir)));
+	const float viewDotNormal = Dot3(viewDir, normal);
+	if (viewDotNormal > -0.1f)
+		return false;
+	// back-project to 3D and forward-project to camera B (in front of B: the warp masked the pixel in)
+	const float3 XcB = TransformW2C(camB, TransformC2W(camA, camRay*depth));
+	const float pz = XcB.z;
+	float2 projB;
+	ProjectPoint(camB, XcB, &projB);
+	// Jacobian d(u,v)/d(X_world): KR = K*R, p = K*Xc_B the projection before the perspective divide
+	// (K's zeros add nothing, so the rows are fx*R0 + cx*R2, fy*R1 + cy*R2, R2)
+	const float3 R0 = (float3)(camB->R[0], camB->R[1], camB->R[2]);
+	const float3 R1 = (float3)(camB->R[3], camB->R[4], camB->R[5]);
+	const float3 R2 = (float3)(camB->R[6], camB->R[7], camB->R[8]);
+	const float3 KR0 = camB->fx*R0 + camB->cx*R2;
+	const float3 KR1 = camB->fy*R1 + camB->cy*R2;
+	const float px = camB->fx*XcB.x + camB->cx*XcB.z;
+	const float py = camB->fy*XcB.y + camB->cy*XcB.z;
+	const float pz2 = pz*pz;
+	const float3 dudX = Div3(KR0*pz - R2*px, pz2);
+	const float3 dvdX = Div3(KR1*pz - R2*py, pz2);
+	// image derivatives at the projected point (+0.5: the texel-centre convention, see ImageMeshWarp)
+	float dx, dy;
+	if (gradMode == 1) {
+		const float u = projB.x + 0.5f, v = projB.y + 0.5f;
+		dx = 0.5f*(SAMPLE(imageB, u + 1.f, v) - SAMPLE(imageB, u - 1.f, v));
+		dy = 0.5f*(SAMPLE(imageB, u, v + 1.f) - SAMPLE(imageB, u, v - 1.f));
+	} else if (gradMode == 3) {
+		// the derivative of the bilinear interpolant from the four texels around the point
+		const int x0 = (int)floor(projB.x), y0 = (int)floor(projB.y);
+		const float fx = projB.x - (float)x0, fy = projB.y - (float)y0;
+		const float v00 = TexelOrZero(imageB, x0, y0), v01 = TexelOrZero(imageB, x0+1, y0);
+		const float v10 = TexelOrZero(imageB, x0, y0+1), v11 = TexelOrZero(imageB, x0+1, y0+1);
+		dx = (1.f - fy)*(v01 - v00) + fy*(v11 - v10);
+		dy = (1.f - fx)*(v10 - v00) + fx*(v11 - v01);
+	} else {
+		dx = SAMPLE(gradXB, projB.x + 0.5f, projB.y + 0.5f);
+		dy = SAMPLE(gradYB, projB.x + 0.5f, projB.y + 0.5f);
+	}
+	// 3D gradient = dzncc * J^T * [dx, dy], projected along the view direction and scaled by 1/dot(viewDir, normal)
+	const float3 grad = dz*(dx*dudX + dy*dvdX);
+	*g = regScale*div_cr(Dot3(grad, viewDir), viewDotNormal);
+	#if GEGENPROBE_REFINE
+	*g = -*g; // counter-check of ENTWURF 10.14 Nr. 1 and 3: the photometric term pushes the wrong way
+	#endif
+	return true;
+}
+
+// ComputeWindowStats: 16x16 work-items per group, one per pixel of A: the six masked window sums, the two
+// rejection gates, ZNCC and its derivative, this pair-direction's reliability partials and the pixel's
+// photometric term, in one pass over the 7x7 window (CUDA's kernelComputeWindowStats). Only warped pixels enter
+// the sums. A contributing pixel adds its term to the reference view's per-pixel sum over its pair-directions and
+// sets this direction's bit, for the one accumulation per reference view (AccumulateFacePhoto). The group's two
+// partial sums go into its OWN slot (a fixed tree), folded in slot order by ReduceBlockSums: S is reproducible
+#define BLOCK 16
+#define TILE (BLOCK + 2*HALF_SIZE)
+__kernel __attribute__((reqd_work_group_size(BLOCK, BLOCK, 1)))
+void ComputeWindowStats(
+	__global const uchar* restrict mask,
+	__global float* restrict gradSum, // the contributing pixels' terms g, summed over the view's directions
+	__global uint* restrict dirBits, // per pixel, the bits of the view's directions it contributes to
+	const uint dirBit, // this direction's bit
+	__global float* restrict blockSums, // 2 floats per group from float blockOffset on: this direction's partials
+	const uint blockOffset,
+	__read_only image2d_t imageA,
+	__global const float* restrict imageAB,
+	__global const float* restrict normals,
+	__global const uint* restrict faceMap,
+	__global const float* restrict depthMap,
+	const Camera camA,
+	const Camera camB,
+	__read_only image2d_t imageB,
+	__read_only image2d_t gradXB,
+	__read_only image2d_t gradYB,
+	const int gradMode,
+	const float regScale,
+	const float gateMeanDiff, const float gateVarRatio)
+{
+	__local float sA[TILE*TILE], sB[TILE*TILE], sW[TILE*TILE];
+	__local float sSumR[BLOCK*BLOCK], sSumRZ[BLOCK*BLOCK];
+	__local int anyMasked;
+	const int width = camA.width, height = camA.height;
+	const int lx = get_local_id(0), ly = get_local_id(1), tid = ly*BLOCK + lx;
+	const int x = get_global_id(0), y = get_global_id(1);
+	const int idxBlock = get_group_id(1)*get_num_groups(0) + get_group_id(0);
+	blockSums += blockOffset;
+	if (tid == 0)
+		anyMasked = 0;
+	barrier(CLK_LOCAL_MEM_FENCE);
+	// the 7x7 windows of the group's 16x16 pixels overlap, so the (image A, warped B, mask) triple of the 22x22
+	// tile they span is staged in local memory once; an invalid sample is staged as zeros
+	const int x0 = get_group_id(0)*BLOCK - HALF_SIZE, y0 = get_group_id(1)*BLOCK - HALF_SIZE;
+	bool any = false;
+	for (int i = tid; i < TILE*TILE; i += BLOCK*BLOCK) {
+		const int gx = x0 + i % TILE, gy = y0 + i / TILE;
+		float a = 0.f, b = 0.f, w = 0.f;
+		if (gx >= 0 && gy >= 0 && gx < width && gy < height && mask[gy*width + gx] == 1) {
+			a = read_imagef(imageA, (int2)(gx, gy)).x;
+			b = imageAB[gy*width + gx];
+			w = 1.f;
+			any = true;
+		}
+		sA[i] = a; sB[i] = b; sW[i] = w;
+	}
+	if (any)
+		atomic_or(&anyMasked, 1);
+	barrier(CLK_LOCAL_MEM_FENCE);
+	// a tile without a single masked sample (most tiles) writes its zeros and leaves, the whole group together
+	if (anyMasked == 0) {
+		if (tid == 0) {
+			blockSums[idxBlock*2 + 0] = 0.f;
+			blockSums[idxBlock*2 + 1] = 0.f;
+		}
+		return;
+	}
+	// this work-item's contribution to the group's reliability sums: 0 outside the image, the border, the mask
+	// or the gates, exactly the pixels the CPU's ScoreMesh S skips; every work-item reaches the reduction
+	float contribR = 0.f, contribRZ = 0.f;
+	if (x < width && y < height) {
+		const int pixIdx = y*width + x;
+		float g = 0.f;
+		bool contributes = false;
+		if (x >= HALF_SIZE && y >= HALF_SIZE && x < width - HALF_SIZE && y < height - HALF_SIZE && mask[pixIdx] == 1) {
+			const int centre = (ly + HALF_SIZE)*TILE + lx + HALF_SIZE;
+			float n = 0.f, sumA = 0.f, sumB = 0.f, sumAA = 0.f, sumBB = 0.f, sumAB = 0.f;
+			for (int dy = -HALF_SIZE; dy <= HALF_SIZE; ++dy) {
+				const int row = centre + dy*TILE;
+				for (int dx = -HALF_SIZE; dx <= HALF_SIZE; ++dx) {
+					const int t = row + dx;
+					const float a = sA[t], b = sB[t];
+					n += sW[t]; sumA += a; sumB += b; sumAA += a*a; sumBB += b*b; sumAB += a*b;
+				}
+			}
+			WindowStats s;
+			if (WindowStatsFromSums(n, sumA, sumB, sumAA, sumBB, sumAB, gateMeanDiff, gateVarRatio, &s)) {
+				float zn, dz, cf;
+				ZnccAndDerivative(&s, n, sA[centre], sB[centre], &zn, &dz, &cf);
+				contribR = cf;
+				contribRZ = cf*(1.f - zn);
+				// mask==1 means the rasterizer covered this pixel, so the face map holds the covering face; a
+				// grazing view of it contributes to S (like the CPU) but no photometric term
+				const float depth = depthMap[pixIdx];
+				if (ComputePhotoPixel(x, y, depth, vload3(faceMap[pixIdx], normals), dz,
+						&camA, &camB, imageB, gradXB, gradYB, gradMode, regScale, &g))
+					contributes = true;
+			}
+		}
+		if (contributes) {
+			gradSum[pixIdx] += g;
+			dirBits[pixIdx] |= dirBit;
+		}
+	}
+	sSumR[tid] = contribR;
+	sSumRZ[tid] = contribRZ;
+	barrier(CLK_LOCAL_MEM_FENCE);
+	for (int stride = (BLOCK*BLOCK) >> 1; stride > 0; stride >>= 1) {
+		if (tid < stride) {
+			sSumR[tid] += sSumR[tid + stride];
+			sSumRZ[tid] += sSumRZ[tid + stride];
+		}
+		barrier(CLK_LOCAL_MEM_FENCE);
+	}
+	if (tid == 0) {
+		blockSums[idxBlock*2 + 0] = sSumR[0];
+		blockSums[idxBlock*2 + 1] = sSumRZ[0];
+	}
+}
+#undef TILE
+#undef BLOCK
+
+
+// AccumulateFacePhoto: one work-item per face the reference view owns (its slice of the tile-sorted owner list),
+// once per reference view after all its pair-directions: the atomic-free photometric accumulation (CUDA's
+// kernelAccumulateFacePhoto). The work-item reduces its own face's pixels, in raster order, and folds them into
+// the face's private slots, which persist across the reference views of one evaluation (one writer per face, in
+// launch order). The face is projected again exactly as the rasterizer did, and a pixel whose face map entry is
+// this face gets its barycentrics and depth from the same PixelBary call, bit for bit.
+// Each direction counts once per vertex it reaches (the CPU's photoGradNorm += 1 per pair-direction): instead of
+// CUDA's 64-bit stamp (group, bits) swapped in with a 64-bit atomicCAS, which this device does not have, every
+// vertex has one 32-bit word with the bits of the current group's directions that already reached it, cleared by
+// the host before every group; a face adds the bits it brings that are new (atomic_or returns the old word) to
+// the vertex's integer count. The same count whatever the schedule.
+inline void CountDirections(__global uint* restrict dirWord, __global uint* restrict vertexCount, const uint v, const uint bits)
+{
+	const uint added = bits & ~atomic_or(&dirWord[v], bits);
+	if (added)
+		atomic_add(&vertexCount[v], popcount(added));
+}
+
+__kernel void AccumulateFacePhoto(
+	__global const float* restrict vertices,
+	__global const uint* restrict faces,
+	__global const uint* restrict ownerList, // the reference view's owner faces from ownerOffset on
+	const uint ownerOffset, const uint numOwners,
+	__global const uint* restrict faceMap,
+	__global const float* restrict gradSum,
+	__global const uint* restrict dirBits,
+	__global float* restrict faceAcc, // 3 per face: Sum over the face's pixels and directions of g_p*b_c, one per corner
+	__global float* restrict facePixels, // 1 per face: how many (pixel, direction) terms contributed (0 = nothing)
+	__global float* restrict faceFoot, // 1 per face: min footprint over the face's pixels; only read where facePixels > 0
+	__global uint* restrict dirWord, // 1 per vertex: the directions of this group that reached it (0 before the group)
+	__global uint* restrict vertexCount, // 1 per vertex: how many directions reached it
+	const Camera camA)
+{
+	const uint idx = get_global_id(0);
+	if (idx >= numOwners)
+		return;
+	const uint f = ownerList[ownerOffset + idx];
+	const uint3 face = vload3(f, faces);
+	// it owns a pixel, so the rasterizer's projection of it succeeded
+	ProjectedFace pf;
+	int ixMin = 0, ixMax = -1, iyMin = 0, iyMax = -1;
+	if (!ProjectFace(vertices, face, &camA, &pf) || !FaceBBox(&pf, &camA, &ixMin, &ixMax, &iyMin, &iyMax))
+		return;
+	float sum0 = 0.f, sum1 = 0.f, sum2 = 0.f;
+	float pixels = 0.f, foot = FLT_MAX;
+	uint faceBits = 0u;
+	for (int iy = iyMin; iy <= iyMax; ++iy) {
+		for (int ix = ixMin; ix <= ixMax; ++ix) {
+			const int pixIdx = iy*camA.width + ix;
+			if (faceMap[pixIdx] != f)
+				continue;
+			const uint m = dirBits[pixIdx];
+			if (m == 0u)
+				continue;
+			float nb0, nb1, nb2, depth;
+			if (!PixelBary(ix, iy, &pf, &nb0, &nb1, &nb2, &depth))
+				continue; // never: the pixel's minimum was this face's, computed by this very call
+			const float g = gradSum[pixIdx];
+			sum0 += g*nb0;
+			sum1 += g*nb1;
+			sum2 += g*nb2;
+			// footprint at camera A (Camera::GetFootprintWorld = depth/focalLength), min over every contributing
+			// pixel of every pair-direction like the CPU's min-of-mins
+			foot = fmin(foot, div_cr(depth, camA.fx));
+			pixels += (float)popcount(m);
+			faceBits |= m;
+		}
+	}
+	if (pixels == 0.f)
+		return; // nothing to fold in; the slots keep what the earlier groups left
+	faceAcc[f*3 + 0] += sum0;
+	faceAcc[f*3 + 1] += sum1;
+	faceAcc[f*3 + 2] += sum2;
+	facePixels[f] += pixels;
+	faceFoot[f] = fmin(faceFoot[f], foot);
+	CountDirections(dirWord, vertexCount, face.x, faceBits);
+	CountDirections(dirWord, vertexCount, face.y, faceBits);
+	CountDirections(dirWord, vertexCount, face.z, faceBits);
+}
+
+
+// ReduceBlockSums: one work-group of GROUP_SIZE, once per evaluation after every pair-direction: the per-group
+// partials of all of them (each direction's groups in their own slots, in launch order) folded into the two sums S
+// is computed from, in a fixed order (strided per work-item, then a fixed tree), so S is the same on every run.
+// The sums go to float offset sumsOffset of the terms
+__kernel __attribute__((reqd_work_group_size(GROUP_SIZE, 1, 1)))
+void ReduceBlockSums(
+	__global const float* restrict blockSums,
+	const uint numSlots,
+	__global float* restrict terms,
+	const uint sumsOffset)
+{
+	__local float sR[GROUP_SIZE], sRZ[GROUP_SIZE];
+	const uint tid = get_local_id(0);
+	float r = 0.f, rz = 0.f;
+	for (uint i = tid; i < numSlots; i += GROUP_SIZE) {
+		r += blockSums[i*2 + 0];
+		rz += blockSums[i*2 + 1];
+	}
+	sR[tid] = r;
+	sRZ[tid] = rz;
+	barrier(CLK_LOCAL_MEM_FENCE);
+	for (uint stride = GROUP_SIZE >> 1; stride > 0; stride >>= 1) {
+		if (tid < stride) {
+			sR[tid] += sR[tid + stride];
+			sRZ[tid] += sRZ[tid + stride];
+		}
+		barrier(CLK_LOCAL_MEM_FENCE);
+	}
+	if (tid == 0) {
+		terms[sumsOffset + 0] = sR[0];
+		terms[sumsOffset + 1] = sRZ[0];
+	}
+}
+
+
+// GatherVertexPhoto: one work-item per vertex, once per evaluation after every pair-direction: the vertex's
+// incident faces walked in the fixed order Mesh::ListIncidentFaces produced and their slots folded in, a fixed
+// sequence of float additions (CUDA's kernelGatherVertexPhoto). Every corner whose vertex id matches counts (a
+// degenerate face may list the vertex twice). The footprint is 0 exactly where no face contributed, i.e. where no
+// direction counted the vertex. Writes the photometric gradient, the direction count (as float) and the
+// footprint into the terms at their float offsets
+__kernel void GatherVertexPhoto(
+	__global const uint* restrict faces,
+	__global const float* restrict normals,
+	__global const uint* restrict vertFaces,
+	__global const uint* restrict vertFaceSizes,
+	__global const uint* restrict vertFacePointers,
+	__global const float* restrict faceAcc,
+	__global const float* restrict facePixels,
+	__global const float* restrict faceFoot,
+	__global const uint* restrict vertexCount,
+	__global float* restrict terms,
+	const uint photoGradOffset, const uint photoCountOffset, const uint footprintOffset,
+	const uint numVertices)
+{
+	const uint v = get_global_id(0);
+	if (v >= numVertices)
+		return;
+	const uint ptr = vertFacePointers[v];
+	const uint numIncident = vertFaceSizes[v];
+	float3 grad = (float3)(0.f);
+	float foot = FLT_MAX;
+	bool seen = false;
+	for (uint i = 0; i < numIncident; ++i) {
+		const uint idxFace = vertFaces[ptr + i];
+		if (facePixels[idxFace] == 0.f)
+			continue; // nothing was accumulated, so every other slot of this face is a zero
+		const uint3 face = vload3(idxFace, faces);
+		const float3 normal = vload3(idxFace, normals);
+		if (face.x == v) grad += normal*faceAcc[idxFace*3 + 0];
+		if (face.y == v) grad += normal*faceAcc[idxFace*3 + 1];
+		if (face.z == v) grad += normal*faceAcc[idxFace*3 + 2];
+		foot = fmin(foot, faceFoot[idxFace]);
+		seen = true;
+	}
+	vstore3(grad, v, terms + photoGradOffset);
+	terms[photoCountOffset + v] = (float)vertexCount[v];
+	terms[footprintOffset + v] = seen ? foot : 0.f;
 }
 
 
