@@ -35,8 +35,8 @@
 * Mirrors the public interface of MVS::CUDA::PatchMatch and MVS::METAL::PatchMatch,
 * so SceneDensify can drive it through the same call shape.
 *
-* Several instances (workers) share the device, its context and the built programs; each has its own
-* command queue, kernel objects and buffers.
+* Several instances (workers) share the device and its context (CLDevice.h); each has its own
+* command queue, programs, kernel objects and buffers.
 * Pure-C++ PIMPL header: no OpenCL types leak here. The kernels live in PatchMatchCL.cl,
 * embedded into the library at configure time and compiled at runtime by the driver.
 */

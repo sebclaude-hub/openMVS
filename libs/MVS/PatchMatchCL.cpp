@@ -35,16 +35,12 @@
 
 #ifdef _USE_OPENCL
 
-// the host API of OpenCL 1.2, the version of the kernel language too
-#define CL_TARGET_OPENCL_VERSION 120
-#include <CL/cl.h>
-#include <CL/cl_ext.h> // cl_khr_pci_bus_info
+#include "CLDevice.h"
 
 #include "PatchMatchCL_cl.h" // kPatchMatchCL: the embedded PatchMatchCL.cl
 #include "ConfidenceCL_cl.h" // kConfidenceCL: the embedded ConfidenceCL.cl
 
 #include <deque>
-#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -85,9 +81,6 @@ using namespace MVS;
 #define PATCHMATCHCL_BAND_GROWTH 1.25
 #define PATCHMATCHCL_BAND_MIN_ROWS 16 // a multiple of PATCHMATCHCL_GROUP_Y
 
-// an OpenCL call that fails leaves the device state unknown: report it and stop, as the CUDA backend does
-#define CL_CHECK(call) CheckCL((call), #call, __FILE__, __LINE__)
-
 #pragma push_macro("VERBOSE")
 #undef VERBOSE
 #define VERBOSE(...) LOG(lt, __VA_ARGS__)
@@ -97,15 +90,6 @@ DEFINE_LOG_NAME(lt, _T("PtchMtch"));
 // S T R U C T S ///////////////////////////////////////////////////
 
 namespace {
-
-void CheckCL(cl_int err, const char* call, const char* file, int line)
-{
-	if (err == CL_SUCCESS)
-		return;
-	VERBOSE("OpenCL error at %s:%d: %s (code %d)", file, line, call, err);
-	ASSERT("OpenCLError" == NULL);
-	exit(EXIT_FAILURE);
-}
 
 // the kernels' View (PatchMatchCL.cl): a view relative to the reference
 struct ClView {
@@ -151,95 +135,9 @@ struct ClConfNeighbor {
 };
 static_assert(sizeof(ClConfNeighbor) == 112, "layout of the ConfNeighbor of ConfidenceCL.cl");
 
-String DeviceInfoString(cl_device_id device, cl_device_info param)
-{
-	size_t len = 0;
-	if (clGetDeviceInfo(device, param, 0, NULL, &len) != CL_SUCCESS || len == 0)
-		return String();
-	std::string value(len, '\0');
-	if (clGetDeviceInfo(device, param, len, &value[0], NULL) != CL_SUCCESS)
-		return String();
-	value.resize(strlen(value.c_str()));
-	value.erase(value.find_last_not_of(' ') + 1); // ex. "OpenCL 3.1 "
-	return String(value);
-}
-
-template <typename T>
-T DeviceInfo(cl_device_id device, cl_device_info param)
-{
-	T value{};
-	clGetDeviceInfo(device, param, sizeof(T), &value, NULL);
-	return value;
-}
-
-// the GPU devices of all platforms, in platform order; only the devices that can build programs
-std::vector<cl_device_id> ListGPUDevices()
-{
-	std::vector<cl_device_id> devices;
-	cl_uint numPlatforms = 0;
-	// no platform at all is an error code (CL_PLATFORM_NOT_FOUND_KHR) of the ICD loader, not an empty list
-	if (clGetPlatformIDs(0, NULL, &numPlatforms) != CL_SUCCESS || numPlatforms == 0)
-		return devices;
-	std::vector<cl_platform_id> platforms(numPlatforms);
-	if (clGetPlatformIDs(numPlatforms, platforms.data(), NULL) != CL_SUCCESS)
-		return devices;
-	for (cl_platform_id platform: platforms) {
-		cl_uint numDevices = 0;
-		if (clGetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, 0, NULL, &numDevices) != CL_SUCCESS || numDevices == 0)
-			continue;
-		std::vector<cl_device_id> platformDevices(numDevices);
-		if (clGetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, numDevices, platformDevices.data(), NULL) != CL_SUCCESS)
-			continue;
-		for (cl_device_id device: platformDevices)
-			if (DeviceInfo<cl_bool>(device, CL_DEVICE_AVAILABLE) && DeviceInfo<cl_bool>(device, CL_DEVICE_COMPILER_AVAILABLE))
-				devices.push_back(device);
-	}
-	return devices;
-}
-
-// the device requested by SEACAVE::CUDA::desiredDeviceIDs (shared by all GPU backends, set by --gpu-device):
-// -1 the GPU with the most compute units times clock (as CUDA picks its best device), >=0 the first
-// listed index into ListGPUDevices(), a CPU sentinel none; NULL if there is no such device
-cl_device_id SelectDevice()
-{
-	const String& deviceIDs = SEACAVE::CUDA::desiredDeviceIDs;
-	if (SEACAVE::CUDA::isCpuRequested(deviceIDs))
-		return NULL;
-	const std::vector<cl_device_id> devices(ListGPUDevices());
-	if (devices.empty())
-		return NULL;
-	const int deviceID = std::atoi(deviceIDs.c_str());
-	if (deviceID >= 0) {
-		if (deviceIDs.find(',') != String::npos)
-			DEBUG("OpenCL: only the first of the GPU devices '%s' is used", deviceIDs.c_str());
-		if ((size_t)deviceID >= devices.size()) {
-			VERBOSE("error: OpenCL GPU device %d requested, but only %u found", deviceID, (unsigned)devices.size());
-			return NULL;
-		}
-		return devices[deviceID];
-	}
-	cl_device_id best = NULL;
-	uint64_t bestScore = 0;
-	for (cl_device_id device: devices) {
-		const uint64_t score = (uint64_t)DeviceInfo<cl_uint>(device, CL_DEVICE_MAX_COMPUTE_UNITS) *
-			std::max(DeviceInfo<cl_uint>(device, CL_DEVICE_MAX_CLOCK_FREQUENCY), 1u);
-		if (best == NULL || score > bestScore) {
-			best = device;
-			bestScore = score;
-		}
-	}
-	return best;
-}
-
-void LogNoDevice()
-{
-	if (SEACAVE::CUDA::isCpuRequested(SEACAVE::CUDA::desiredDeviceIDs))
-		return;
-	VERBOSE("OpenCL: no GPU device found; with Mesa rusticl enable the driver, ex. RUSTICL_ENABLE=radeonsi");
-}
-
-// the device with its context, shared by the PatchMatch instances (the workers) alive at a time, while each
-// worker owns its queue, its programs and kernel objects and its buffers.
+// the state the PatchMatch instances (the workers) alive at a time share: the device with its context
+// (CLDevice.h), the check that the kernels build, and the band statistics, while each worker owns its queue,
+// its programs and kernel objects and its buffers.
 // Programs are not shared between workers: rusticl shares the compute state of a kernel build (a program) between
 // all queues, each queue has its own radeonsi context with its own scratch buffer, and on GPUs before GFX11
 // (Polaris) radeonsi patches the scratch address into the shader binary. A kernel with scratch (ProcessPixel) used
@@ -248,35 +146,17 @@ void LogNoDevice()
 // probe/cl/scratch_race.cpp of the project, Aufgabe 32). With one program per worker each compute state is bound
 // by one queue only and uploaded once; the builds come from the shader cache (~50 ms each).
 struct SharedDevice {
-	cl_device_id device = NULL;
-	cl_context context = NULL;
+	std::shared_ptr<CL::Device> dev;
 	cl_program program = NULL; // without NUM_VIEWS: only ScoreSamples, the check that the kernels build
 	bool valid = false;
-	// device limits
-	cl_ulong maxAlloc = 0;
-	size_t maxImageWidth = 0, maxImageHeight = 0, maxImageLayers = 0;
 	std::mutex mutex;
 	// the row bands (under mutex): by reference width, the largest ratio of the time of the first
 	// half-iteration of a level to that of its InitializeScore seen by any worker
 	std::map<int, double> firstPerInit;
 
-	explicit SharedDevice(cl_device_id _device) : device(_device) {
-		ASSERT(device != NULL);
-		cl_int err;
-		context = clCreateContext(NULL, 1, &device, NULL, NULL, &err);
-		if (err != CL_SUCCESS) {
-			VERBOSE("error: OpenCL context not created (%d)", err);
-			return;
-		}
-		maxAlloc = DeviceInfo<cl_ulong>(device, CL_DEVICE_MAX_MEM_ALLOC_SIZE);
-		maxImageWidth = DeviceInfo<size_t>(device, CL_DEVICE_IMAGE2D_MAX_WIDTH);
-		maxImageHeight = DeviceInfo<size_t>(device, CL_DEVICE_IMAGE2D_MAX_HEIGHT);
-		maxImageLayers = DeviceInfo<size_t>(device, CL_DEVICE_IMAGE_MAX_ARRAY_SIZE);
-		if (!DeviceInfo<cl_bool>(device, CL_DEVICE_IMAGE_SUPPORT)) {
-			VERBOSE("error: the OpenCL device has no image support");
-			return;
-		}
-		program = BuildProgram(PATCHMATCHCL_BUILD_OPTIONS, kPatchMatchCL);
+	explicit SharedDevice(const std::shared_ptr<CL::Device>& _dev) : dev(_dev) {
+		ASSERT(dev && dev->valid);
+		program = dev->BuildProgram(PATCHMATCHCL_BUILD_OPTIONS, kPatchMatchCL, "PatchMatch");
 		if (program == NULL)
 			return;
 		valid = true;
@@ -284,51 +164,13 @@ struct SharedDevice {
 	~SharedDevice() {
 		if (program)
 			clReleaseProgram(program);
-		if (context)
-			clReleaseContext(context);
-	}
-
-	// build embedded kernels (src) with the given options; the build log is reported on failure
-	cl_program BuildProgram(std::string options, const char* src) {
-		TIMER_START();
-		// for measurements only: extra build options of the kernels (ex. -DHW_FILTER=0, see PatchMatchCL.cl)
-		if (const char* const extra = getenv("OPENMVS_OPENCL_BUILD_OPTIONS")) {
-			options += ' ';
-			options += extra;
-			if (program == NULL)
-				VERBOSE("OpenCL: extra kernel build options '%s' set by OPENMVS_OPENCL_BUILD_OPTIONS", extra);
-		}
-		cl_int err;
-		cl_program prog = clCreateProgramWithSource(context, 1, &src, NULL, &err);
-		if (err != CL_SUCCESS) {
-			VERBOSE("error: OpenCL program not created (%d)", err);
-			return NULL;
-		}
-		err = clBuildProgram(prog, 1, &device, options.c_str(), NULL, NULL);
-		if (err != CL_SUCCESS) {
-			size_t len = 0;
-			clGetProgramBuildInfo(prog, device, CL_PROGRAM_BUILD_LOG, 0, NULL, &len);
-			std::string log(len, '\0');
-			if (len)
-				clGetProgramBuildInfo(prog, device, CL_PROGRAM_BUILD_LOG, len, &log[0], NULL);
-			VERBOSE("error: the OpenCL %s kernels do not build (%d, options '%s'):\n%s", src == kConfidenceCL ? "confidence" : "PatchMatch", err, options.c_str(), log.c_str());
-			clReleaseProgram(prog);
-			return NULL;
-		}
-		if (program == NULL) // the first program: report the device
-			VERBOSE("OpenCL device: %s (%s, %u compute units, %u MiB); kernels built in %.0f ms",
-				DeviceInfoString(device, CL_DEVICE_NAME).c_str(), DeviceInfoString(device, CL_DEVICE_VERSION).c_str(),
-				DeviceInfo<cl_uint>(device, CL_DEVICE_MAX_COMPUTE_UNITS),
-				(unsigned)(DeviceInfo<cl_ulong>(device, CL_DEVICE_GLOBAL_MEM_SIZE) >> 20),
-				(double)TIMER_GET());
-		return prog;
 	}
 
 	// a worker's program of the kernels for numViews neighbor views (see above why per worker)
 	cl_program BuildPatchMatchProgram(int numViews, bool bGeom) {
 		TIMER_START();
 		const std::string options = String::FormatString("%s -DNUM_VIEWS=%d -DGEOM=%d", PATCHMATCHCL_BUILD_OPTIONS, numViews, bGeom ? 1 : 0);
-		const cl_program prog = BuildProgram(options, kPatchMatchCL);
+		const cl_program prog = dev->BuildProgram(options, kPatchMatchCL, "PatchMatch");
 		if (prog == NULL)
 			exit(EXIT_FAILURE); // the program without NUM_VIEWS built, so this is a defect of the kernels
 		VERBOSE("OpenCL PatchMatch program for %d views%s built in %.0f ms",
@@ -338,7 +180,7 @@ struct SharedDevice {
 	// a worker's program of the confidence kernels; NULL if it does not build
 	cl_program BuildConfidenceProgram() {
 		TIMER_START();
-		const cl_program prog = BuildProgram(PATCHMATCHCL_BUILD_OPTIONS, kConfidenceCL);
+		const cl_program prog = dev->BuildProgram(PATCHMATCHCL_BUILD_OPTIONS, kConfidenceCL, "confidence");
 		if (prog)
 			VERBOSE("OpenCL confidence program built in %.0f ms", (double)TIMER_GET());
 		return prog;
@@ -346,21 +188,19 @@ struct SharedDevice {
 	typedef std::lock_guard<std::mutex> Lock;
 };
 
-// the shared device of the requested GPU, created by the first instance and released with the last one
+// the shared state of the requested GPU, created by the first instance and released with the last one
 std::shared_ptr<SharedDevice> AcquireSharedDevice()
 {
 	static std::mutex mutex;
 	static std::weak_ptr<SharedDevice> current;
-	const cl_device_id device = SelectDevice();
-	if (device == NULL) {
-		LogNoDevice();
+	const std::shared_ptr<CL::Device> dev(CL::AcquireDevice());
+	if (!dev || !dev->valid)
 		return nullptr;
-	}
 	std::lock_guard<std::mutex> l(mutex);
 	std::shared_ptr<SharedDevice> shared(current.lock());
-	if (shared && shared->device == device)
+	if (shared && shared->dev == dev)
 		return shared;
-	shared = std::make_shared<SharedDevice>(device);
+	shared = std::make_shared<SharedDevice>(dev);
 	if (shared->valid)
 		current = shared;
 	return shared;
@@ -431,7 +271,7 @@ struct CL::PatchMatch::Impl {
 			return;
 		// profiling: the band heights follow the measured kernel time
 		cl_int err;
-		queue = clCreateCommandQueue(shared->context, shared->device, CL_QUEUE_PROFILING_ENABLE, &err);
+		queue = clCreateCommandQueue(shared->dev->context, shared->dev->device, CL_QUEUE_PROFILING_ENABLE, &err);
 		if (err != CL_SUCCESS) {
 			VERBOSE("error: OpenCL command queue not created (%d)", err);
 			return;
@@ -497,27 +337,27 @@ struct CL::PatchMatch::Impl {
 		desc.image_height = (size_t)height;
 		desc.image_array_size = (size_t)layers;
 		cl_int err;
-		cl_mem m = clCreateImage(shared->context, CL_MEM_READ_ONLY, &format, &desc, NULL, &err);
+		cl_mem m = clCreateImage(shared->dev->context, CL_MEM_READ_ONLY, &format, &desc, NULL, &err);
 		CL_CHECK(err);
 		return m;
 	}
 	cl_mem CreateBuffer(cl_mem_flags flags, size_t size) {
 		cl_int err;
-		cl_mem m = clCreateBuffer(shared->context, flags, size, NULL, &err);
+		cl_mem m = clCreateBuffer(shared->dev->context, flags, size, NULL, &err);
 		CL_CHECK(err);
 		return m;
 	}
 
 	// whether an image array of the given size fits the device limits (one allocation each)
 	bool FitsImageArray(int width, int height, int layers) const {
-		return (size_t)width <= shared->maxImageWidth && (size_t)height <= shared->maxImageHeight && (size_t)layers <= shared->maxImageLayers &&
-			(cl_ulong)width * (cl_ulong)height * (cl_ulong)layers * sizeof(float) <= shared->maxAlloc;
+		return (size_t)width <= shared->dev->maxImageWidth && (size_t)height <= shared->dev->maxImageHeight && (size_t)layers <= shared->dev->maxImageLayers &&
+			(cl_ulong)width * (cl_ulong)height * (cl_ulong)layers * sizeof(float) <= shared->dev->maxAlloc;
 	}
 
 	// whether the per-pixel buffers of a reference of the given size fit the device limit (one allocation
 	// each): the planes (16 B a pixel) are the largest, the costs buffer is at most as large (costsBytes)
 	bool FitsReference(const cv::Size& size) const {
-		return (cl_ulong)size.width * (cl_ulong)size.height * sizeof(cl_float4) <= shared->maxAlloc;
+		return (cl_ulong)size.width * (cl_ulong)size.height * sizeof(cl_float4) <= shared->dev->maxAlloc;
 	}
 
 	// grow the device buffers to hold the views of a level: every layer as large as the largest view,
@@ -893,28 +733,7 @@ bool CL::DeviceMemory(size_t& freeMemory, size_t& totalMemory)
 	const cl_device_id device = SelectDevice();
 	if (device == NULL)
 		return false;
-	totalMemory = (size_t)DeviceInfo<cl_ulong>(device, CL_DEVICE_GLOBAL_MEM_SIZE);
-	freeMemory = totalMemory;
-	// for tests only: pretend this much device memory is free (also more than there is, to force a worker count)
-	if (const char* const testFree = getenv("OPENMVS_OPENCL_TEST_FREE_MB")) {
-		freeMemory = (size_t)std::strtoull(testFree, NULL, 10) << 20;
-		VERBOSE("OpenCL: free device memory set to %u MiB by OPENMVS_OPENCL_TEST_FREE_MB", (unsigned)(freeMemory >> 20));
-		return true;
-	}
-	// the memory counters of the amdgpu kernel driver (what other processes hold is not free); OpenCL itself
-	// only reports the size
-	if (DeviceInfoString(device, CL_DEVICE_EXTENSIONS).find("cl_khr_pci_bus_info") == String::npos)
-		return true;
-	cl_device_pci_bus_info_khr bus;
-	if (clGetDeviceInfo(device, CL_DEVICE_PCI_BUS_INFO_KHR, sizeof(bus), &bus, NULL) != CL_SUCCESS)
-		return true;
-	const String dir(String::FormatString("/sys/bus/pci/devices/%04x:%02x:%02x.%x/", bus.pci_domain, bus.pci_bus, bus.pci_device, bus.pci_function));
-	unsigned long long total = 0, used = 0;
-	std::ifstream fTotal(dir + "mem_info_vram_total"), fUsed(dir + "mem_info_vram_used");
-	if (!(fTotal >> total) || !(fUsed >> used) || total == 0 || used > total)
-		return true;
-	totalMemory = (size_t)total;
-	freeMemory = (size_t)(total - used);
+	DeviceMemory(device, freeMemory, totalMemory);
 	return true;
 }
 
