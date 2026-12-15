@@ -40,8 +40,8 @@
 // correctly rounded single precision division.
 //
 // The kernels in the order of one evaluation: the rasterization of the mesh into the views
-// (VertexOutcodes, ListFaceCandidates, ProjectMeshDepth/Face/Owners), the per-view owner lists (CountOwners, ScanViewCounts, CompactOwners,
-// SortOwnersTile), the reference view's depth map and pixel rays (FaceDepth, PixelRays), per pair-direction the
+// (VertexOutcodes, ListFaceCandidates, ProjectMeshDepth/Face/Owners), per reference view its owner list (CountOwners, ScanViewCounts,
+// CompactOwners, Count/Scan/ScatterOwnerTiles), the reference view's depth map and pixel rays (FaceDepth, PixelRays), per pair-direction the
 // warp of image B into A (ImageMeshWarp) and the window statistics with the per-pixel photometric term
 // (ComputeWindowStats), per reference view the atomic-free accumulation over its faces (AccumulateFacePhoto),
 // and once per evaluation the reduction of the reliability sums (ReduceBlockSums) and the per-vertex gather
@@ -554,15 +554,18 @@ inline float PixelDepth(__global const float* restrict vertices, __global const 
 
 // O W N E R   L I S T S ///////////////////////////////////////////
 
-// The dense per-view lists of the faces whose owner bit is set, built once per evaluation after every view is
-// rasterized (CUDA's kernelCountOwners/ScanViewCounts/CompactOwners/SortOwnersTile): CountOwners (one work-group
-// per view) popcounts the view's words, ScanViewCounts (one work-item) prefix-sums the counts into the views'
-// offsets into one packed list (numViews+1 entries, the last the total the host sizes the list by),
-// CompactOwners (one work-group per view) writes the face ids in face order and SortOwnersTile reorders every
-// view's slice by the image tile the face's box starts in (the tile computed twice, for the histogram and for the
-// scatter, instead of kept in a third list-sized buffer: device memory, MeshRefineCL::ScoreMesh). The accumulation then runs one work-item per face its
-// reference view owns. The list order does not touch the result: a face folds its own pixels, in raster order,
-// into its own slots. All integer, so the scans may run in any order (CUDA's warp shuffles become local memory).
+// The dense list of the faces whose owner bit is set in one reference view, built before the view's accumulation
+// (CUDA's kernelCountOwners/ScanViewCounts/CompactOwners/SortOwnersTile, there once per evaluation over every view;
+// here per view, as the views' face maps come and go through the host's face-map pool). The view's owner words
+// are split into `parts` consecutive runs of partWords words, one work-group each, so that one view keeps every
+// compute unit busy: CountOwners popcounts each run, ScanViewCounts (one work-item) prefix-sums the counts into
+// the runs' offsets into the list (parts+1 entries, the last the list's length), CompactOwners writes each run's
+// face ids in face order, and Count/Scan/ScatterOwnerTiles reorder the list by the image tile the face's box
+// starts in, each part of the list in a work-group of its own (the tile computed twice, for the histogram and for
+// the scatter, instead of kept in a third list-sized buffer). The accumulation then runs one work-item per face the
+// view owns, reading the length from the offsets (no read-back). Neither the list order nor its place touch the
+// result: a face folds its own pixels, in raster order, into its own slots. All integer, so the scans may run in
+// any order (CUDA's warp shuffles become local memory).
 
 #define GROUP_SIZE 256 // the work-group size of the owner-list kernels (set by the host as well)
 #define MAX_TILE_BUCKETS 4096 // the most tiles of a view the host chooses (MeshRefineCL::UploadImages)
@@ -589,13 +592,14 @@ inline uint GroupScanExclusive(const uint v, uint* total, __local uint* scratch)
 __kernel __attribute__((reqd_work_group_size(GROUP_SIZE, 1, 1)))
 void CountOwners(
 	__global const uint* restrict ownerBits, // numWords per view, view-major
-	__global uint* restrict counts, // 1 per view
-	const uint numWords)
+	__global uint* restrict counts, // 1 per run
+	const uint numWords, const uint view, const uint partWords)
 {
 	__local uint scratch[GROUP_SIZE];
-	__global const uint* words = ownerBits + (size_t)get_group_id(0) * numWords;
+	const uint first = get_group_id(0) * partWords, end = min(first + partWords, numWords);
+	__global const uint* words = ownerBits + (size_t)view * numWords;
 	uint n = 0;
-	for (uint w = get_local_id(0); w < numWords; w += GROUP_SIZE)
+	for (uint w = first + get_local_id(0); w < end; w += GROUP_SIZE)
 		n += popcount(words[w]);
 	uint total;
 	GroupScanExclusive(n, &total, scratch);
@@ -622,16 +626,17 @@ __kernel __attribute__((reqd_work_group_size(GROUP_SIZE, 1, 1)))
 void CompactOwners(
 	__global const uint* restrict ownerBits,
 	__global const uint* restrict offsets,
-	__global uint* restrict ownerList, // offsets[numViews] entries: every view's owner faces, in face order
-	const uint numWords)
+	__global uint* restrict ownerList, // offsets[parts] entries: the view's owner faces, in face order
+	const uint numWords, const uint view, const uint partWords)
 {
 	__local uint scratch[GROUP_SIZE];
-	__global const uint* words = ownerBits + (size_t)get_group_id(0) * numWords;
+	const uint first = get_group_id(0) * partWords, end = min(first + partWords, numWords);
+	__global const uint* words = ownerBits + (size_t)view * numWords;
 	__global uint* list = ownerList + offsets[get_group_id(0)];
 	uint running = 0;
-	for (uint base = 0; base < numWords; base += GROUP_SIZE) {
+	for (uint base = first; base < end; base += GROUP_SIZE) {
 		const uint w = base + get_local_id(0);
-		uint bits = w < numWords ? words[w] : 0u;
+		uint bits = w < end ? words[w] : 0u;
 		uint total;
 		uint pos = running + GroupScanExclusive(popcount(bits), &total, scratch);
 		while (bits) {
@@ -655,21 +660,33 @@ inline uint OwnerTileKey(__global const float* restrict vertices, __global const
 	return (uint)min((iyMin >> tileShiftY) * tilesX + (ixMin >> tileShiftX), numBuckets - 1);
 }
 
+// the part of the view's owner list (length in offsets[parts]) the work-group `chunk` of `chunks` sorts
+inline void OwnerChunk(__global const uint* restrict offsets, const uint parts, const uint chunk, const uint chunks, uint* off, uint* n)
+{
+	const uint length = offsets[parts];
+	*off = (uint)((ulong)length * chunk / chunks);
+	*n = (uint)((ulong)length * (chunk + 1) / chunks) - *off;
+}
+
+// the sort by tile in three kernels, so that every compute unit takes a part of the list and the list still
+// comes out in the order of the tiles over the whole view: CountOwnerTiles writes each part's tile histogram
+// (chunks x MAX_TILE_BUCKETS counts), ScanOwnerTiles (one work-group) turns them into each part's first
+// position per tile (tile-major, part-minor), ScatterOwnerTiles moves each face to its position
 __kernel __attribute__((reqd_work_group_size(GROUP_SIZE, 1, 1)))
-void SortOwnersTile(
+void CountOwnerTiles(
 	__global const float* restrict vertices,
 	__global const uint* restrict faces,
 	__global const Camera* restrict cameras, // one per view
-	__global const uint* restrict offsets,
+	__global const uint* restrict offsets, // the list's length in offsets[parts]
 	__global const uint* restrict listIn,
-	__global uint* restrict listOut,
-	const int tileShiftX, const int tileShiftY)
+	__global uint* restrict tileCounts, // MAX_TILE_BUCKETS per part
+	const int tileShiftX, const int tileShiftY, const uint view, const uint parts)
 {
 	__local uint hist[MAX_TILE_BUCKETS];
-	__local uint scratch[GROUP_SIZE];
-	const uint view = get_group_id(0), lid = get_local_id(0);
+	const uint chunk = get_group_id(0), lid = get_local_id(0);
 	const Camera cam = cameras[view];
-	const uint off = offsets[view], n = offsets[view+1] - off;
+	uint off, n;
+	OwnerChunk(offsets, parts, chunk, get_num_groups(0), &off, &n);
 	const int tilesX = (cam.width + (1 << tileShiftX) - 1) >> tileShiftX;
 	const int numBuckets = tilesX * ((cam.height + (1 << tileShiftY) - 1) >> tileShiftY);
 	for (int b = lid; b < MAX_TILE_BUCKETS; b += GROUP_SIZE)
@@ -678,25 +695,60 @@ void SortOwnersTile(
 	for (uint i = lid; i < n; i += GROUP_SIZE)
 		atomic_inc(&hist[OwnerTileKey(vertices, faces, &cam, listIn[off + i], tileShiftX, tileShiftY, tilesX, numBuckets)]);
 	barrier(CLK_LOCAL_MEM_FENCE);
-	// exclusive scan of the buckets: each work-item sums a run of consecutive buckets, the runs are scanned,
-	// then each run turned into its buckets' first positions
+	for (int b = lid; b < MAX_TILE_BUCKETS; b += GROUP_SIZE)
+		tileCounts[chunk*MAX_TILE_BUCKETS + b] = hist[b];
+}
+
+__kernel __attribute__((reqd_work_group_size(GROUP_SIZE, 1, 1)))
+void ScanOwnerTiles(
+	__global uint* restrict tileCounts, // in: the counts of every part, out: the part's first position per tile
+	const uint chunks)
+{
+	__local uint scratch[GROUP_SIZE];
+	// each work-item a run of consecutive tiles: their totals over the parts, the runs scanned, then the positions
 	#define RUN (MAX_TILE_BUCKETS / GROUP_SIZE)
+	const uint lid = get_local_id(0);
 	uint run = 0;
 	for (uint k = 0; k < RUN; ++k)
-		run += hist[lid*RUN + k];
+		for (uint c = 0; c < chunks; ++c)
+			run += tileCounts[c*MAX_TILE_BUCKETS + lid*RUN + k];
 	uint total;
 	uint pos = GroupScanExclusive(run, &total, scratch);
-	for (uint k = 0; k < RUN; ++k) {
-		const uint c = hist[lid*RUN + k];
-		hist[lid*RUN + k] = pos;
-		pos += c;
-	}
+	for (uint k = 0; k < RUN; ++k)
+		for (uint c = 0; c < chunks; ++c) {
+			const uint idx = c*MAX_TILE_BUCKETS + lid*RUN + k;
+			const uint count = tileCounts[idx];
+			tileCounts[idx] = pos;
+			pos += count;
+		}
 	#undef RUN
+}
+
+__kernel __attribute__((reqd_work_group_size(GROUP_SIZE, 1, 1)))
+void ScatterOwnerTiles(
+	__global const float* restrict vertices,
+	__global const uint* restrict faces,
+	__global const Camera* restrict cameras, // one per view
+	__global const uint* restrict offsets, // the list's length in offsets[parts]
+	__global const uint* restrict listIn,
+	__global uint* restrict listOut,
+	__global const uint* restrict tileCounts, // the part's first position per tile (ScanOwnerTiles)
+	const int tileShiftX, const int tileShiftY, const uint view, const uint parts)
+{
+	__local uint hist[MAX_TILE_BUCKETS];
+	const uint chunk = get_group_id(0), lid = get_local_id(0);
+	const Camera cam = cameras[view];
+	uint off, n;
+	OwnerChunk(offsets, parts, chunk, get_num_groups(0), &off, &n);
+	const int tilesX = (cam.width + (1 << tileShiftX) - 1) >> tileShiftX;
+	const int numBuckets = tilesX * ((cam.height + (1 << tileShiftY) - 1) >> tileShiftY);
+	for (int b = lid; b < MAX_TILE_BUCKETS; b += GROUP_SIZE)
+		hist[b] = tileCounts[chunk*MAX_TILE_BUCKETS + b];
 	barrier(CLK_LOCAL_MEM_FENCE);
 	for (uint i = lid; i < n; i += GROUP_SIZE) {
 		const uint idxFace = listIn[off + i];
 		const uint p = atomic_inc(&hist[OwnerTileKey(vertices, faces, &cam, idxFace, tileShiftX, tileShiftY, tilesX, numBuckets)]);
-		listOut[off + p] = idxFace;
+		listOut[p] = idxFace;
 	}
 }
 
@@ -1093,8 +1145,9 @@ inline void CountDirections(__global uint* restrict dirWord, __global uint* rest
 __kernel void AccumulateFacePhoto(
 	__global const float* restrict vertices,
 	__global const uint* restrict faces,
-	__global const uint* restrict ownerList, // the reference view's owner faces from ownerOffset on
-	const uint ownerOffset, const uint numOwners,
+	__global const uint* restrict ownerList, // the reference view's owner faces
+	__global const uint* restrict ownerOffsets, // their number in ownerOffsets[parts]
+	const uint parts,
 	__global const uint* restrict faceMap,
 	__global const float* restrict gradSum,
 	__global const uint* restrict dirBits,
@@ -1106,9 +1159,9 @@ __kernel void AccumulateFacePhoto(
 	const Camera camA)
 {
 	const uint idx = get_global_id(0);
-	if (idx >= numOwners)
+	if (idx >= ownerOffsets[parts])
 		return;
-	const uint f = ownerList[ownerOffset + idx];
+	const uint f = ownerList[idx];
 	const uint3 face = vload3(f, faces);
 	// it owns a pixel, so the rasterizer's projection of it succeeded
 	ProjectedFace pf;
