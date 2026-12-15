@@ -194,6 +194,10 @@ protected:
 	// numGroups work-groups of OwnerGroupSize work-items (the owner-list kernels and ReduceBlockSums)
 	template <typename... Args>
 	void LaunchGroups(cl_kernel kernel, size_t numGroups, const Args&... args);
+	// one work-item per pixel of a width x height view, in 16x4 work-groups (ImageMeshWarp, FaceDepth: 2-D ids instead of
+	// an integer division per pixel, and compact blocks of A map to compact regions of B)
+	template <typename... Args>
+	void LaunchPixels(cl_kernel kernel, int width, int height, const Args&... args);
 	// one work-item per pixel of a width x height view, in 16x16 work-groups (ComputeWindowStats)
 	template <typename... Args>
 	void LaunchTiles(cl_kernel kernel, int width, int height, const Args&... args);
@@ -228,7 +232,7 @@ public:
 	cl_kernel kProjectMeshDepth = NULL, kProjectMeshFace = NULL, kProjectMeshOwners = NULL;
 	cl_kernel kComputeFaceNormal = NULL, kComputeSmoothnessGradient = NULL, kFaceHistogram = NULL, kReduceFaceAreasPair = NULL;
 	cl_kernel kCountOwners = NULL, kScanViewCounts = NULL, kCompactOwners = NULL, kSortOwnersTile = NULL;
-	cl_kernel kFaceDepth = NULL, kImageMeshWarp = NULL, kComputeWindowStats = NULL, kAccumulateFacePhoto = NULL;
+	cl_kernel kFaceDepth = NULL, kPixelRays = NULL, kImageMeshWarp = NULL, kComputeWindowStats = NULL, kAccumulateFacePhoto = NULL;
 	cl_kernel kReduceBlockSums = NULL, kGatherVertexPhoto = NULL;
 	static constexpr size_t OwnerGroupSize = 256; // GROUP_SIZE of SceneRefineCL.cl
 	static constexpr uint32_t MaxTileBuckets = 4096; // MAX_TILE_BUCKETS of SceneRefineCL.cl
@@ -239,8 +243,8 @@ public:
 
 	Buffer vertices, faces, faceNormals;
 	// the scratch of the largest view: the rasterizer's depth bits, the warp mask, the direction bits, the
-	// warped image B in A, the photometric sums and the depth map of the reference view
-	Buffer projDepth, mask, dirBits, imageAB, gradSum, depthA;
+	// warped image B in A, the photometric sums, the depth map of the reference view and its rays (PixelRays)
+	Buffer projDepth, mask, dirBits, imageAB, gradSum, depthA, raysA;
 	// the rasterizer's list of the faces a view keeps (one word per pixel of the largest view; a longer list
 	// overflows, and the passes run over all faces) and its length
 	Buffer faceList, faceListCount;
@@ -311,13 +315,13 @@ MeshRefineCL::~MeshRefineCL()
 		view.faceMap.Release();
 		view.keepMask.Release();
 	}
-	for (Buffer* b: {&vertices, &faces, &faceNormals, &projDepth, &mask, &dirBits, &imageAB, &gradSum, &depthA, &faceList, &faceListCount, &statsBlockSums, &terms,
+	for (Buffer* b: {&vertices, &faces, &faceNormals, &projDepth, &mask, &dirBits, &imageAB, &gradSum, &depthA, &raysA, &faceList, &faceListCount, &statsBlockSums, &terms,
 			&vertexVerticesCont, &vertexVerticesSizes, &vertexVerticesPointers, &vertBoundary,
 			&vertexFacesCont, &vertexFacesSizes, &vertexFacesPointers, &faceHist[0], &faceHist[1], &faceAreas, &ownerBits,
 			&ownerCounts, &ownerOffsets, &ownerList, &ownerListSorted, &cameras, &faceAcc, &facePixels, &faceFoot, &dirWord, &vertexCount})
 		b->Release();
 	for (cl_kernel k: {kProjectMeshDepth, kProjectMeshFace, kProjectMeshOwners, kComputeFaceNormal, kComputeSmoothnessGradient, kFaceHistogram, kReduceFaceAreasPair,
-			kCountOwners, kScanViewCounts, kCompactOwners, kSortOwnersTile, kFaceDepth, kImageMeshWarp, kComputeWindowStats, kAccumulateFacePhoto,
+			kCountOwners, kScanViewCounts, kCompactOwners, kSortOwnersTile, kFaceDepth, kPixelRays, kImageMeshWarp, kComputeWindowStats, kAccumulateFacePhoto,
 			kReduceBlockSums, kGatherVertexPhoto})
 		if (k)
 			clReleaseKernel(k);
@@ -365,6 +369,7 @@ bool MeshRefineCL::InitKernels()
 	kCompactOwners = Kernel("CompactOwners");
 	kSortOwnersTile = Kernel("SortOwnersTile");
 	kFaceDepth = Kernel("FaceDepth");
+	kPixelRays = Kernel("PixelRays");
 	kImageMeshWarp = Kernel("ImageMeshWarp");
 	kComputeWindowStats = Kernel("ComputeWindowStats");
 	kAccumulateFacePhoto = Kernel("AccumulateFacePhoto");
@@ -476,6 +481,14 @@ void MeshRefineCL::LaunchGroups(cl_kernel kernel, size_t numGroups, const Args&.
 	CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 1, NULL, &global, &local, 0, NULL, NULL));
 }
 template <typename... Args>
+void MeshRefineCL::LaunchPixels(cl_kernel kernel, int width, int height, const Args&... args)
+{
+	ASSERT(width > 0 && height > 0);
+	SetArgs(kernel, args...);
+	const size_t local[2] = {16, 4}, global[2] = {((size_t)width + 15) / 16 * 16, ((size_t)height + 3) / 4 * 4};
+	CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 2, NULL, global, local, 0, NULL, NULL));
+}
+template <typename... Args>
 void MeshRefineCL::LaunchTiles(cl_kernel kernel, int width, int height, const Args&... args)
 {
 	ASSERT(width > 0 && height > 0);
@@ -503,7 +516,8 @@ size_t MeshRefineCL::DeviceMemoryEstimate(unsigned nScales, float fScaleStep) co
 		bytes += area * (sizeof(FIndex) + sizeof(uint8_t)); // face map and keep-mask at the finest scale
 		maxArea = MAXF(maxArea, area);
 	}
-	// the scratch of the largest view (depth bits 4, mask 1, direction bits 4, imageAB 4, sums 4, depth 4, face list 4 bytes)
+	// the scratch of the largest view (depth bits 4, mask 1, direction bits 4, imageAB 4, sums 4, depth 4, face list 4 bytes;
+	// the reference rays, one float per column and row, are negligible)
 	bytes += maxArea * 25;
 	bytes += (maxArea / (16*16) + 1) * 2*sizeof(float) * NumDirections();
 	// the input mesh during the preparation of the first scale: vertices, faces, the face histograms and areas
@@ -663,6 +677,7 @@ bool MeshRefineCL::UploadImages()
 		!Ensure(imageAB, sizeof(float)*area, "the warped image") ||
 		!Ensure(gradSum, sizeof(float)*area, "the photometric sums") ||
 		!Ensure(depthA, sizeof(float)*area, "the reference depth map") ||
+		!Ensure(raysA, sizeof(float)*(maxSize.width + maxSize.height), "the reference rays") ||
 		!Ensure(faceList, sizeof(uint32_t)*area, "the face list") ||
 		!Ensure(faceListCount, sizeof(uint32_t), "the face list"))
 		return false;
@@ -976,7 +991,9 @@ bool MeshRefineCL::ScoreMesh(MeshRefineStep::Terms& out)
 		CL_CHECK(clEnqueueFillBuffer(queue, gradSum.mem, &zero, sizeof(zero), 0, sizeof(float)*area, 0, NULL, NULL));
 		CL_CHECK(clEnqueueFillBuffer(queue, dirBits.mem, &zero, sizeof(zero), 0, sizeof(uint32_t)*area, 0, NULL, NULL));
 		CL_CHECK(clEnqueueFillBuffer(queue, dirWord.mem, &zero, sizeof(zero), 0, sizeof(uint32_t)*numVertices, 0, NULL, NULL));
-		Launch(kFaceDepth, area, vertices.mem, faces.mem, viewA.faceMap.mem, depthA.mem, MakeCLCamera(images[idxImageA].camera, viewA.size));
+		const ClCamera camA(MakeCLCamera(images[idxImageA].camera, viewA.size));
+		LaunchPixels(kFaceDepth, viewA.size.width, viewA.size.height, vertices.mem, faces.mem, viewA.faceMap.mem, depthA.mem, camA);
+		Launch(kPixelRays, (size_t)(viewA.size.width + viewA.size.height), raysA.mem, camA);
 		for (uint32_t bit=0; bit<32 && d<directions.size() && directions[d].i == idxImageA; ++bit, ++d)
 			ProcessPair(idxImageA, directions[d].j, numSlots, 1u << bit);
 		AccumulateView(idxImageA);
@@ -1020,7 +1037,7 @@ void MeshRefineCL::ProcessPair(uint32_t idxImageA, uint32_t idxImageB, uint32_t&
 	const ClCamera camB(MakeCLCamera(imageDataB.camera, viewB.size));
 	const size_t area((size_t)viewA.size.area());
 	// a missing keep-mask is passed as some valid buffer and never read
-	Launch(kImageMeshWarp, area, vertices.mem, faces.mem, depthA.mem, viewB.faceMap.mem,
+	LaunchPixels(kImageMeshWarp, viewA.size.width, viewA.size.height, vertices.mem, faces.mem, depthA.mem, raysA.mem, viewB.faceMap.mem,
 		viewA.keepMaskValid ? viewA.keepMask.mem : mask.mem, viewB.keepMaskValid ? viewB.keepMask.mem : mask.mem,
 		(cl_int)viewA.keepMaskValid, (cl_int)viewB.keepMaskValid,
 		mask.mem, imageAB.mem, camA, camB, viewB.image);
@@ -1028,7 +1045,7 @@ void MeshRefineCL::ProcessPair(uint32_t idxImageA, uint32_t idxImageB, uint32_t&
 	const float RegularizationScale((float)((REAL)(imageDataA.avgDepth*imageDataB.avgDepth)/(imageDataA.camera.GetFocalLength()*imageDataB.camera.GetFocalLength())));
 	LaunchTiles(kComputeWindowStats, viewA.size.width, viewA.size.height,
 		mask.mem, gradSum.mem, dirBits.mem, (cl_uint)dirBit, statsBlockSums.mem, (cl_uint)(2*numSlots),
-		viewA.image, imageAB.mem, faceNormals.mem, viewA.faceMap.mem, depthA.mem, camA, camB,
+		viewA.image, imageAB.mem, faceNormals.mem, viewA.faceMap.mem, depthA.mem, raysA.mem, camA, camB,
 		viewB.image, ImageOrDummy(viewB.imageGrad[0], idxImageB), ImageOrDummy(viewB.imageGrad[1], idxImageB),
 		(cl_int)OPTREFINE::nImageGradient, RegularizationScale,
 		(float)OPTREFINE::fGateMeanDiff, (float)OPTREFINE::fGateVarRatio);
