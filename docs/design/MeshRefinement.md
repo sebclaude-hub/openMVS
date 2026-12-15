@@ -317,12 +317,12 @@ why:
 | Aspect | CUDA | OpenCL |
 |---|---|---|
 | Rasterizer depth test | one 64-bit `atomicMin` of (depth bits, face id) | three passes over the same per-face computation (`ProjectMeshDepth`, `ProjectMeshFace`, `ProjectMeshOwners`): 32-bit `atomic_min` of the depth bits, then of the face id where the depth won, then one `atomic_or` per face into its owner bit; the same lexicographic minimum, so the same face map (rusticl/radeonsi has no 64-bit atomics) |
-| Owner bits | warp ballot | `atomic_or` once per face; the owner lists are counted, scanned in local memory, compacted and tile-sorted (`CountOwners`, `ScanViewCounts`, `CompactOwners`, `SortOwnersTile`) |
+| Owner bits | warp ballot | `atomic_or` once per face; the owner lists are counted, scanned in local memory, compacted and tile-sorted (`CountOwners`, `ScanViewCounts`, `CompactOwners`, `SortOwnersTile`); the sort computes each face's tile twice (histogram, scatter) instead of keeping it in a third list-sized buffer |
 | Direction count per vertex | 64-bit (group, bits) stamp swapped in with `atomicCAS` | a 32-bit word per vertex holding the current group's direction bits, cleared before every group; `atomic_or` returns the old word, the new bits go into an integer `atomic_add` count; the same count |
 | Rounding | `__f*_rn` intrinsics | `#pragma OPENCL FP_CONTRACT OFF` in the whole program, correctly rounded division and square root (`div_cr`, `sqrt_cr`) where the device does not round them correctly |
 | Image B sampling | hardware bilinear `tex2D` | hardware bilinear sampler by default (`-DHW_FILTER=1`); `-DHW_FILTER=0` samples in software like the CPU's `Sampler::Linear`, for the parity check against the CPU |
 | Launches | the evaluation recorded once per scale as a CUDA graph | every kernel enqueued on one in-order queue, a `clFlush` after every rasterized view, pair-direction and accumulation: rusticl submits everything up to the next flush or blocking call as one GPU job, and a whole evaluation in one job exceeds the 2 s GPU watchdog |
-| Device memory | allocated as needed, a failed allocation is an error | the whole residency (every view's images of all scales, its face map and keep-mask at the finest size, the scratch of the largest view, the input mesh) estimated before any work (`MeshRefineCL::DeviceMemoryEstimate`) against a budget of free memory − 1/20 of the device − 64 MiB; over it, and on any later allocation that does not fit (the evaluation buffers, sized by the prepared mesh), `RefineMeshCL` returns `false` with the need and the budget in the log, and `main` falls back to the CPU |
+| Device memory | allocated as needed, a failed allocation is an error | the whole residency (every view's images of all scales, its face map and keep-mask at the finest size, the scratch of the largest view, the input mesh) estimated before any work (`MeshRefineCL::DeviceMemoryEstimate`) against a budget of free memory − 1/20 of the device − 64 MiB; over it, and on any later allocation that does not fit (the evaluation buffers, sized by the prepared mesh), `RefineMeshCL` returns `false` with the need and the budget in the log, and `main` falls back to the CPU. Every allocation stays counted after its release: rusticl/radeonsi keep a released buffer resident for reuse by an allocation of at most its size (down to about two thirds), so a buffer that grows leaves its old self resident; the face maps and the per-pixel scratch are therefore sized for the finest scale already at the first (`MeshRefineCL::FinestSize`) |
 
 Kernel build options (appended through the environment variable `OPENMVS_OPENCL_BUILD_OPTIONS`, which
 is meant for checks only): `-DHW_FILTER=0` (above), `-DGEGENPROBE_RASTER=1` (the face pass takes the
@@ -600,5 +600,6 @@ one `RefineMesh` run per cell, CPU/CUDA as noted.
    single GPU's memory at the finest scale; the fix is to stream views in and out of residency,
    which is unimplemented. The OpenCL backend has the same residency (the face map stored once at
    the finest size); it checks it before any work and falls back to the CPU when it does not fit (on a
-   4 GB device, ETH3D pipes at `--resolution-level 1` is estimated at 1.1 GB, while facade at that level
-   and full resolution are estimated beyond the budget).
+   4 GB device, ETH3D pipes at `--resolution-level 1` is estimated at 1.1 GB and allocates 1.3 GB, courtyard
+   is estimated at 3.0 GB and allocates 3.56 GB of a 3.70 GB budget (3.5 M faces at the finest scale), while
+   facade at that level and full resolution are estimated beyond the budget).
