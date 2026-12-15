@@ -345,7 +345,8 @@ inline float PixelDepth(__global const float* restrict vertices, __global const 
 // per view) popcounts the view's words, ScanViewCounts (one work-item) prefix-sums the counts into the views'
 // offsets into one packed list (numViews+1 entries, the last the total the host sizes the list by),
 // CompactOwners (one work-group per view) writes the face ids in face order and SortOwnersTile reorders every
-// view's slice by the image tile the face's box starts in. The accumulation then runs one work-item per face its
+// view's slice by the image tile the face's box starts in (the tile computed twice, for the histogram and for the
+// scatter, instead of kept in a third list-sized buffer: device memory, MeshRefineCL::ScoreMesh). The accumulation then runs one work-item per face its
 // reference view owns. The list order does not touch the result: a face folds its own pixels, in raster order,
 // into its own slots. All integer, so the scans may run in any order (CUDA's warp shuffles become local memory).
 
@@ -428,6 +429,18 @@ void CompactOwners(
 	}
 }
 
+// the tile bucket of an owner face of a view: the tile its box starts in, row-major over tilesX tiles per row
+inline uint OwnerTileKey(__global const float* restrict vertices, __global const uint* restrict faces, const Camera* cam,
+	const uint idxFace, const int tileShiftX, const int tileShiftY, const int tilesX, const int numBuckets)
+{
+	ProjectedFace pf;
+	int ixMin = 0, ixMax = -1, iyMin = 0, iyMax = -1;
+	// it owns a pixel of this view, so the projection succeeds (tile 0 otherwise, harmless)
+	if (!ProjectFace(vertices, vload3(idxFace, faces), cam, &pf) || !FaceBBox(&pf, cam, &ixMin, &ixMax, &iyMin, &iyMax))
+		ixMin = iyMin = 0;
+	return (uint)min((iyMin >> tileShiftY) * tilesX + (ixMin >> tileShiftX), numBuckets - 1);
+}
+
 __kernel __attribute__((reqd_work_group_size(GROUP_SIZE, 1, 1)))
 void SortOwnersTile(
 	__global const float* restrict vertices,
@@ -435,7 +448,6 @@ void SortOwnersTile(
 	__global const Camera* restrict cameras, // one per view
 	__global const uint* restrict offsets,
 	__global const uint* restrict listIn,
-	__global uint* restrict keys, // scratch, one per list entry
 	__global uint* restrict listOut,
 	const int tileShiftX, const int tileShiftY)
 {
@@ -449,17 +461,8 @@ void SortOwnersTile(
 	for (int b = lid; b < MAX_TILE_BUCKETS; b += GROUP_SIZE)
 		hist[b] = 0;
 	barrier(CLK_LOCAL_MEM_FENCE);
-	for (uint i = lid; i < n; i += GROUP_SIZE) {
-		const uint idxFace = listIn[off + i];
-		ProjectedFace pf;
-		int ixMin = 0, ixMax = -1, iyMin = 0, iyMax = -1;
-		// it owns a pixel of this view, so the projection succeeds (tile 0 otherwise, harmless)
-		if (!ProjectFace(vertices, vload3(idxFace, faces), &cam, &pf) || !FaceBBox(&pf, &cam, &ixMin, &ixMax, &iyMin, &iyMax))
-			ixMin = iyMin = 0;
-		const uint key = (uint)min((iyMin >> tileShiftY) * tilesX + (ixMin >> tileShiftX), numBuckets - 1);
-		keys[off + i] = key;
-		atomic_inc(&hist[key]);
-	}
+	for (uint i = lid; i < n; i += GROUP_SIZE)
+		atomic_inc(&hist[OwnerTileKey(vertices, faces, &cam, listIn[off + i], tileShiftX, tileShiftY, tilesX, numBuckets)]);
 	barrier(CLK_LOCAL_MEM_FENCE);
 	// exclusive scan of the buckets: each work-item sums a run of consecutive buckets, the runs are scanned,
 	// then each run turned into its buckets' first positions
@@ -477,8 +480,9 @@ void SortOwnersTile(
 	#undef RUN
 	barrier(CLK_LOCAL_MEM_FENCE);
 	for (uint i = lid; i < n; i += GROUP_SIZE) {
-		const uint p = atomic_inc(&hist[keys[off + i]]);
-		listOut[off + p] = listIn[off + i];
+		const uint idxFace = listIn[off + i];
+		const uint p = atomic_inc(&hist[OwnerTileKey(vertices, faces, &cam, idxFace, tileShiftX, tileShiftY, tilesX, numBuckets)]);
+		listOut[off + p] = idxFace;
 	}
 }
 

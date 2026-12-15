@@ -94,7 +94,9 @@ static ClCamera MakeCLCamera(const Camera& camera, const Image8U::Size& size)
 // refinement against an estimate of what it will hold (DeviceMemoryEstimate), and at every allocation
 // against the same budget; a refinement that does not fit fails (Failed()), and the caller falls back to
 // the CPU. Every allocation stays counted against the budget when it is released, because rusticl/radeonsi
-// return the memory of released objects only lazily (see PatchMatchCL.cpp).
+// return the memory of released objects only lazily (see PatchMatchCL.cpp): the winsys keeps a released buffer
+// for an allocation of at most its size (down to two thirds of it), so a buffer that grows leaves its old self
+// resident. Hence the face maps and the per-pixel scratch are sized for the finest scale from the start.
 class MeshRefineCL {
 public:
 	// a device buffer that only grows (see the class note)
@@ -106,6 +108,7 @@ public:
 	// store necessary data about a view
 	struct View {
 		Image8U::Size size;
+		Image8U::Size finestSize; // the size at the finest scale (FinestSize), what the face map and the scratch are sized for
 		cl_mem image = NULL; // image2d_t CL_R/CL_FLOAT like the CPU's View::image, bilinearly filtered by the sampler of the kernels
 		cl_mem imageGrad[2] = {NULL, NULL}; // x/y derivatives (ComputeRefineImageGradient), stencil modes 0 and 2 only
 		Buffer faceMap; // the face covering each pixel (NO_ID none), sized for the finest scale
@@ -147,6 +150,8 @@ public:
 	size_t DeviceMemoryBudget() const { return budget; }
 	size_t DeviceMemoryAllocated() const { return allocated; }
 
+	// the size of a view at the finest scale (scale 1): the size PrepareRefineImage loads the image at
+	Image8U::Size FinestSize(const Image& imageData) const;
 	bool InitImages(float scale, float sigma=0);
 	void PrefetchImages(float scale, float sigma);
 	bool PrepareImages(float scale, float sigma);
@@ -244,9 +249,9 @@ public:
 	Buffer faceHist[2], faceAreas; // ListFaceAreas() scratch: two per-view face histograms and the reduced per-face areas
 	Buffer ownerBits; // per view, one bit per face set iff the face won at least one pixel (OwnerWords() words per view)
 	// the per-view owner lists of one evaluation (see CountOwners in SceneRefineCL.cl): the counts, the offsets
-	// (numViews+1, the last the total; mirrored in ownerOffsetsHost), the compacted list, the sort keys, the
-	// list sorted by tile; and the views' cameras at the current scale, and the tile grid of the sort
-	Buffer ownerCounts, ownerOffsets, ownerList, ownerKeys, ownerListSorted, cameras;
+	// (numViews+1, the last the total; mirrored in ownerOffsetsHost), the compacted list, the list sorted by
+	// tile; and the views' cameras at the current scale, and the tile grid of the sort
+	Buffer ownerCounts, ownerOffsets, ownerList, ownerListSorted, cameras;
 	std::vector<uint32_t> ownerOffsetsHost;
 	int tileShiftX = 6, tileShiftY = 3;
 	// the per-face slots of the accumulation (3 floats per face, then 1 and 1), the per-vertex direction word of
@@ -304,7 +309,7 @@ MeshRefineCL::~MeshRefineCL()
 	for (Buffer* b: {&vertices, &faces, &faceNormals, &projDepth, &mask, &dirBits, &imageAB, &gradSum, &depthA, &statsBlockSums, &terms,
 			&vertexVerticesCont, &vertexVerticesSizes, &vertexVerticesPointers, &vertBoundary,
 			&vertexFacesCont, &vertexFacesSizes, &vertexFacesPointers, &faceHist[0], &faceHist[1], &faceAreas, &ownerBits,
-			&ownerCounts, &ownerOffsets, &ownerList, &ownerKeys, &ownerListSorted, &cameras, &faceAcc, &facePixels, &faceFoot, &dirWord, &vertexCount})
+			&ownerCounts, &ownerOffsets, &ownerList, &ownerListSorted, &cameras, &faceAcc, &facePixels, &faceFoot, &dirWord, &vertexCount})
 		b->Release();
 	for (cl_kernel k: {kProjectMeshDepth, kProjectMeshFace, kProjectMeshOwners, kComputeFaceNormal, kComputeSmoothnessGradient, kFaceHistogram, kReduceFaceAreasPair,
 			kCountOwners, kScanViewCounts, kCompactOwners, kSortOwnersTile, kFaceDepth, kImageMeshWarp, kComputeWindowStats, kAccumulateFacePhoto,
@@ -578,14 +583,32 @@ bool MeshRefineCL::InitImages(float scale, float sigma)
 	return UploadImages();
 }
 
+Image8U::Size MeshRefineCL::FinestSize(const Image& imageData) const
+{
+	ASSERT(imageData.IsValid());
+	unsigned level(nResolutionLevel);
+	const unsigned imageSize(imageData.RecomputeMaxResolution(level, nMinResolution));
+	// the image file's size resized like ReloadImage() in PrepareRefineImage, without loading the pixels
+	Image imageCopy(imageData);
+	imageCopy.image.release();
+	if (!imageCopy.ReloadImage(scene.platforms, imageSize, false))
+		return Image8U::Size(0,0); // PrepareRefineImage has loaded it, so only a file changed meanwhile: sized per scale then
+	return Image8U::Size((int)imageCopy.width, (int)imageCopy.height);
+}
+
 // the device half: the images of the new scale (the previous scale's released), the face maps and the
 // keep-masks, the per-pixel scratch of the largest view, and the working size and camera PrepareImages()
-// derived applied to the scene's Image
+// derived applied to the scene's Image. The face maps and the scratch are sized at the first scale for the
+// finest one (FinestSize, before the scene's Image takes the working size), so they never grow
 bool MeshRefineCL::UploadImages()
 {
 	ASSERT(hostViews.GetSize() == images.GetSize());
-	views.Resize(images.GetSize());
-	Image8U::Size maxSize(0,0);
+	if (views.GetSize() != images.GetSize()) {
+		views.Resize(images.GetSize());
+		FOREACH(idxImage, views)
+			views[idxImage].finestSize = (images[idxImage].IsValid() ? FinestSize(images[idxImage]) : Image8U::Size(0,0));
+	}
+	Image8U::Size maxSize(0,0), maxScaleSize(0,0); // the largest view of the finest scale and of this one
 	FOREACH(idxImage, views) {
 		View& view = views[idxImage];
 		view.ReleaseImages();
@@ -610,7 +633,8 @@ bool MeshRefineCL::UploadImages()
 				host.imageGrad[i].release();
 			}
 		}
-		const size_t area((size_t)size.area());
+		ASSERT(view.finestSize.area() == 0 || (size.width <= view.finestSize.width && size.height <= view.finestSize.height));
+		const size_t area(MAXF((size_t)size.area(), (size_t)view.finestSize.area()));
 		if (!Ensure(view.faceMap, sizeof(FIndex)*area, "a face map"))
 			return false;
 		view.keepMaskValid = !host.keepMask.empty();
@@ -622,10 +646,10 @@ bool MeshRefineCL::UploadImages()
 				return false;
 			host.keepMask.release();
 		}
-		if (maxSize.width < size.width)
-			maxSize.width = size.width;
-		if (maxSize.height < size.height)
-			maxSize.height = size.height;
+		maxSize.width = MAXF(maxSize.width, MAXF(size.width, view.finestSize.width));
+		maxSize.height = MAXF(maxSize.height, MAXF(size.height, view.finestSize.height));
+		maxScaleSize.width = MAXF(maxScaleSize.width, size.width);
+		maxScaleSize.height = MAXF(maxScaleSize.height, size.height);
 	}
 	const size_t area(maxSize.area());
 	if (!Ensure(projDepth, sizeof(uint32_t)*area, "the depth bits") ||
@@ -640,7 +664,7 @@ bool MeshRefineCL::UploadImages()
 	if (!Ensure(statsBlockSums, sizeof(float)*2*maxBlocks*NumDirections(), "the window statistics"))
 		return false;
 	// the views' cameras at this scale (zeros for an invalid view, whose owner list is empty) and the tile grid
-	// of the owner sort: 64x8 pixel tiles, coarsened until the largest view has at most MaxTileBuckets
+	// of the owner sort: 64x8 pixel tiles, coarsened until the largest view of this scale has at most MaxTileBuckets
 	{
 		std::vector<ClCamera> clCameras(images.GetSize());
 		memset(clCameras.data(), 0, sizeof(ClCamera)*clCameras.size());
@@ -652,7 +676,7 @@ bool MeshRefineCL::UploadImages()
 	}
 	tileShiftX = 6; tileShiftY = 3;
 	const auto tileBuckets = [&]() {
-		return (((uint32_t)maxSize.width + (1u<<tileShiftX) - 1) >> tileShiftX) * (((uint32_t)maxSize.height + (1u<<tileShiftY) - 1) >> tileShiftY);
+		return (((uint32_t)maxScaleSize.width + (1u<<tileShiftX) - 1) >> tileShiftX) * (((uint32_t)maxScaleSize.height + (1u<<tileShiftY) - 1) >> tileShiftY);
 	};
 	for (bool bX=true; tileBuckets() > MaxTileBuckets; bX=!bX)
 		++(bX ? tileShiftX : tileShiftY);
@@ -862,12 +886,11 @@ bool MeshRefineCL::ScoreMesh(MeshRefineStep::Terms& out)
 		const size_t capacity(sizeof(uint32_t)*(numOwners + numOwners/4));
 		if (ownerList.size < sizeof(uint32_t)*numOwners &&
 			(!Ensure(ownerList, capacity, "the owner list") ||
-			 !Ensure(ownerKeys, capacity, "the owner sort keys") ||
 			 !Ensure(ownerListSorted, capacity, "the sorted owner list")))
 			return false;
 		LaunchGroups(kCompactOwners, numViews, ownerBits.mem, ownerOffsets.mem, ownerList.mem, numWords);
 		LaunchGroups(kSortOwnersTile, numViews, vertices.mem, faces.mem, cameras.mem, ownerOffsets.mem,
-			ownerList.mem, ownerKeys.mem, ownerListSorted.mem, (cl_int)tileShiftX, (cl_int)tileShiftY);
+			ownerList.mem, ownerListSorted.mem, (cl_int)tileShiftX, (cl_int)tileShiftY);
 	}
 	#ifdef _DEBUG
 	// the list must be exactly the set bits of every view, in face order, and the sorted list a permutation of
