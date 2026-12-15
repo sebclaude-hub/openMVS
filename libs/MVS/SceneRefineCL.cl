@@ -41,12 +41,12 @@
 //
 // The kernels in the order of one evaluation: the rasterization of the mesh into the views
 // (ProjectMeshDepth/Face/Owners), the per-view owner lists (CountOwners, ScanViewCounts, CompactOwners,
-// SortOwnersTile), the reference view's depth map (FaceDepth), per pair-direction the warp of image B into A
-// (ImageMeshWarp) and the window statistics with the per-pixel photometric term (ComputeWindowStats), per
-// reference view the atomic-free accumulation over its faces (AccumulateFacePhoto), and once per evaluation
-// the reduction of the reliability sums (ReduceBlockSums) and the per-vertex gather (GatherVertexPhoto); the
-// face normals, the Laplacian and bi-Laplacian, and the per-face areas of the preparation (FaceHistogram,
-// ReduceFaceAreasPair). Where CUDA uses 64-bit atomics or warp primitives this port uses 32-bit atomics and
+// SortOwnersTile), the reference view's depth map and pixel rays (FaceDepth, PixelRays), per pair-direction the
+// warp of image B into A (ImageMeshWarp) and the window statistics with the per-pixel photometric term
+// (ComputeWindowStats), per reference view the atomic-free accumulation over its faces (AccumulateFacePhoto),
+// and once per evaluation the reduction of the reliability sums (ReduceBlockSums) and the per-vertex gather
+// (GatherVertexPhoto); the face normals, the Laplacian and bi-Laplacian, and the per-face areas of the
+// preparation (FaceHistogram, ReduceFaceAreasPair). Where CUDA uses 64-bit atomics or warp primitives this port uses 32-bit atomics and
 // local memory, with the same results (see each kernel).
 //
 // Build options set by the host (SceneRefineCL.cpp, from SceneRefineCommon.h, so the constants cannot drift):
@@ -634,11 +634,30 @@ __kernel void FaceDepth(
 	__global float* restrict depthMap,
 	const Camera cam)
 {
-	const int pixIdx = get_global_id(0);
-	if (pixIdx >= cam.width*cam.height)
+	const int x = get_global_id(0), y = get_global_id(1);
+	if (x >= cam.width || y >= cam.height)
 		return;
+	const int pixIdx = y*cam.width + x;
 	const uint idxFace = faceMap[pixIdx];
-	depthMap[pixIdx] = idxFace == NO_ID ? 0.f : PixelDepth(vertices, faces, idxFace, &cam, pixIdx % cam.width, pixIdx / cam.width);
+	depthMap[pixIdx] = idxFace == NO_ID ? 0.f : PixelDepth(vertices, faces, idxFace, &cam, x, y);
+}
+
+// PixelRays: one work-item per column and row of the reference view, once per accumulation group: PixelRay's
+// two divisions depend on one coordinate each, so the ray of pixel (x,y) is (rays[x], rays[width+y], 1), the very
+// numbers PixelRay computes, for the warps and the photometric terms of the view's pair-directions
+__kernel void PixelRays(
+	__global float* restrict rays,
+	const Camera cam)
+{
+	const int i = get_global_id(0);
+	if (i < cam.width)
+		rays[i] = div_cr((float)i - cam.cx, cam.fx);
+	else if (i < cam.width + cam.height)
+		rays[i] = div_cr((float)(i - cam.width) - cam.cy, cam.fy);
+}
+inline float3 TableRay(__global const float* restrict rays, const int width, const int x, const int y)
+{
+	return (float3)(rays[x], rays[width + y], 1.f);
 }
 
 // the images are sampled with texel centres at integer+0.5 (CUDA's tex2D with non-normalised coordinates), the
@@ -676,6 +695,7 @@ __kernel void ImageMeshWarp(
 	__global const float* restrict vertices,
 	__global const uint* restrict faces,
 	__global const float* restrict depthMapA,
+	__global const float* restrict raysA, // PixelRays of view A
 	__global const uint* restrict faceMapB,
 	__global const uchar* restrict keepA, // per-pixel keep-mask of image A, only read if hasKeepA
 	__global const uchar* restrict keepB, // per-pixel keep-mask of image B, only read if hasKeepB
@@ -686,16 +706,16 @@ __kernel void ImageMeshWarp(
 	const Camera camB,
 	__read_only image2d_t imageB)
 {
-	const int pixIdx = get_global_id(0);
-	if (pixIdx >= camA.width*camA.height)
+	const int x = get_global_id(0), y = get_global_id(1);
+	if (x >= camA.width || y >= camA.height)
 		return;
-	const int x = pixIdx % camA.width, y = pixIdx / camA.width;
+	const int pixIdx = y*camA.width + x;
 	float convergePix = 0.f;
 	uchar convergeMask = 0;
 	// a masked-out pixel of A never seeds a sample
 	const float depthA = depthMapA[pixIdx];
 	if ((!hasKeepA || keepA[pixIdx]) && depthA > 0.f) {
-		const float3 Xw = TransformC2W(&camA, PixelRay(&camA, (float)x, (float)y) * depthA);
+		const float3 Xw = TransformC2W(&camA, TableRay(raysA, camA.width, x, y) * depthA);
 		const float3 XcB = TransformW2C(&camB, Xw);
 		const float pz = XcB.z;
 		float2 projB;
@@ -781,13 +801,12 @@ inline float TexelOrZero(__read_only image2d_t img, const int x, const int y)
 // three corners share before their barycentrics; false if the surface is seen at a grazing angle. gradMode is
 // OPTREFINE::nImageGradient: image B differenced directly (1 central, 3 derivative of the bilinear interpolant),
 // or the precomputed stencil images (0, 2)
-inline bool ComputePhotoPixel(const int x, const int y, const float depth, const float3 normal, const float dz,
+inline bool ComputePhotoPixel(const float3 camRay, const float depth, const float3 normal, const float dz,
 	const Camera* camA, const Camera* camB,
 	__read_only image2d_t imageB, __read_only image2d_t gradXB, __read_only image2d_t gradYB,
 	const int gradMode, const float regScale, float* g)
 {
 	// view direction in world space (normalized like Eigen's normalized(); never zero, its z is 1 before rotation)
-	const float3 camRay = PixelRay(camA, (float)x, (float)y);
 	const float3 worldDir = RotateC2W(camA, camRay);
 	const float3 viewDir = Div3(worldDir, sqrt_cr(Dot3(worldDir, worldDir)));
 	const float viewDotNormal = Dot3(viewDir, normal);
@@ -845,6 +864,9 @@ inline bool ComputePhotoPixel(const int x, const int y, const float depth, const
 // partial sums go into its OWN slot (a fixed tree), folded in slot order by ReduceBlockSums: S is reproducible
 #define BLOCK 16
 #define TILE (BLOCK + 2*HALF_SIZE)
+#if TILE > 32
+#error "the mask bits of a tile row are one 32-bit word"
+#endif
 __kernel __attribute__((reqd_work_group_size(BLOCK, BLOCK, 1)))
 void ComputeWindowStats(
 	__global const uchar* restrict mask,
@@ -858,6 +880,7 @@ void ComputeWindowStats(
 	__global const float* restrict normals,
 	__global const uint* restrict faceMap,
 	__global const float* restrict depthMap,
+	__global const float* restrict raysA, // PixelRays of view A
 	const Camera camA,
 	const Camera camB,
 	__read_only image2d_t imageB,
@@ -867,7 +890,8 @@ void ComputeWindowStats(
 	const float regScale,
 	const float gateMeanDiff, const float gateVarRatio)
 {
-	__local float sA[TILE*TILE], sB[TILE*TILE], sW[TILE*TILE];
+	__local float2 sAB[TILE*TILE]; // (image A, warped B) of the tile, zeros where not warped
+	__local uint sRow[TILE]; // per tile row, bit i set iff sample i of the row is warped
 	__local float sSumR[BLOCK*BLOCK], sSumRZ[BLOCK*BLOCK];
 	__local int anyMasked;
 	const int width = camA.width, height = camA.height;
@@ -877,21 +901,23 @@ void ComputeWindowStats(
 	blockSums += blockOffset;
 	if (tid == 0)
 		anyMasked = 0;
+	if (tid < TILE)
+		sRow[tid] = 0u;
 	barrier(CLK_LOCAL_MEM_FENCE);
-	// the 7x7 windows of the group's 16x16 pixels overlap, so the (image A, warped B, mask) triple of the 22x22
-	// tile they span is staged in local memory once; an invalid sample is staged as zeros
+	// the 7x7 windows of the group's 16x16 pixels overlap, so the (image A, warped B) pair and the mask bit of the
+	// 22x22 tile they span are staged in local memory once; an invalid sample is staged as zeros
 	const int x0 = get_group_id(0)*BLOCK - HALF_SIZE, y0 = get_group_id(1)*BLOCK - HALF_SIZE;
 	bool any = false;
 	for (int i = tid; i < TILE*TILE; i += BLOCK*BLOCK) {
 		const int gx = x0 + i % TILE, gy = y0 + i / TILE;
-		float a = 0.f, b = 0.f, w = 0.f;
+		float a = 0.f, b = 0.f;
 		if (gx >= 0 && gy >= 0 && gx < width && gy < height && mask[gy*width + gx] == 1) {
 			a = read_imagef(imageA, (int2)(gx, gy)).x;
 			b = imageAB[gy*width + gx];
-			w = 1.f;
+			atomic_or(&sRow[i / TILE], 1u << (i % TILE));
 			any = true;
 		}
-		sA[i] = a; sB[i] = b; sW[i] = w;
+		sAB[i] = (float2)(a, b);
 	}
 	if (any)
 		atomic_or(&anyMasked, 1);
@@ -911,27 +937,35 @@ void ComputeWindowStats(
 		const int pixIdx = y*width + x;
 		float g = 0.f;
 		bool contributes = false;
-		if (x >= HALF_SIZE && y >= HALF_SIZE && x < width - HALF_SIZE && y < height - HALF_SIZE && mask[pixIdx] == 1) {
+		// the pixel's own mask bit (it is inside the view, so staged exactly as mask[pixIdx] == 1)
+		if (x >= HALF_SIZE && y >= HALF_SIZE && x < width - HALF_SIZE && y < height - HALF_SIZE &&
+			((sRow[ly + HALF_SIZE] >> (lx + HALF_SIZE)) & 1u)) {
 			const int centre = (ly + HALF_SIZE)*TILE + lx + HALF_SIZE;
-			float n = 0.f, sumA = 0.f, sumB = 0.f, sumAA = 0.f, sumBB = 0.f, sumAB = 0.f;
+			// the count of warped samples in the window: a float sum of 0s and 1s is exact, so the integer count
+			// of the mask bits is the same number
+			uint count = 0u;
+			for (int dy = 0; dy <= 2*HALF_SIZE; ++dy)
+				count += popcount((sRow[ly + dy] >> lx) & ((1u << (2*HALF_SIZE+1)) - 1u));
+			const float n = (float)count;
+			float sumA = 0.f, sumB = 0.f, sumAA = 0.f, sumBB = 0.f, sumAB = 0.f;
 			for (int dy = -HALF_SIZE; dy <= HALF_SIZE; ++dy) {
 				const int row = centre + dy*TILE;
 				for (int dx = -HALF_SIZE; dx <= HALF_SIZE; ++dx) {
-					const int t = row + dx;
-					const float a = sA[t], b = sB[t];
-					n += sW[t]; sumA += a; sumB += b; sumAA += a*a; sumBB += b*b; sumAB += a*b;
+					const float2 ab = sAB[row + dx];
+					const float a = ab.x, b = ab.y;
+					sumA += a; sumB += b; sumAA += a*a; sumBB += b*b; sumAB += a*b;
 				}
 			}
 			WindowStats s;
 			if (WindowStatsFromSums(n, sumA, sumB, sumAA, sumBB, sumAB, gateMeanDiff, gateVarRatio, &s)) {
 				float zn, dz, cf;
-				ZnccAndDerivative(&s, n, sA[centre], sB[centre], &zn, &dz, &cf);
+				ZnccAndDerivative(&s, n, sAB[centre].x, sAB[centre].y, &zn, &dz, &cf);
 				contribR = cf;
 				contribRZ = cf*(1.f - zn);
 				// mask==1 means the rasterizer covered this pixel, so the face map holds the covering face; a
 				// grazing view of it contributes to S (like the CPU) but no photometric term
 				const float depth = depthMap[pixIdx];
-				if (ComputePhotoPixel(x, y, depth, vload3(faceMap[pixIdx], normals), dz,
+				if (ComputePhotoPixel(TableRay(raysA, width, x, y), depth, vload3(faceMap[pixIdx], normals), dz,
 						&camA, &camB, imageB, gradXB, gradYB, gradMode, regScale, &g))
 					contributes = true;
 			}
