@@ -62,6 +62,33 @@ typedef Mesh::VIndex VIndex;
 typedef Mesh::Face Face;
 typedef Mesh::FIndex FIndex;
 
+// the kernels' Camera (SceneRefineCL.cl), passed by value: a pinhole view at the current scale
+struct ClCamera {
+	float fx, fy, cx, cy;
+	float R[9]; // world -> camera, row-major
+	float C[3];
+	int32_t width, height;
+};
+static_assert(sizeof(ClCamera) == 72, "layout of the Camera of SceneRefineCL.cl");
+
+static ClCamera MakeCLCamera(const Camera& camera, const Image8U::Size& size)
+{
+	ASSERT(!camera.IsSpherical());
+	ASSERT(camera.K(0,1) == 0 && camera.K(1,0) == 0 && camera.K(2,0) == 0 && camera.K(2,1) == 0 && camera.K(2,2) == 1);
+	ASSERT(size.width > 0 && size.height > 0);
+	ClCamera cam;
+	cam.fx = (float)camera.K(0,0); cam.fy = (float)camera.K(1,1);
+	cam.cx = (float)camera.K(0,2); cam.cy = (float)camera.K(1,2);
+	const Matrix3x3f R(camera.R);
+	for (int i=0; i<9; ++i)
+		cam.R[i] = R.val[i];
+	const Point3f C(camera.C);
+	cam.C[0] = C.x; cam.C[1] = C.y; cam.C[2] = C.z;
+	cam.width = size.width; cam.height = size.height;
+	ASSERT(cam.fx > 0 && cam.fy > 0);
+	return cam;
+}
+
 // the OpenCL port of MeshRefineCUDA (SceneRefineCUDA.cpp): the same members and order of the work, for
 // pinhole cameras (docs/design/MeshRefinement.md). Unlike CUDA it checks its device memory: before the
 // refinement against an estimate of what it will hold (DeviceMemoryEstimate), and at every allocation
@@ -123,6 +150,8 @@ public:
 	void ListVertexFacesPre();
 	void ListVertexFacesPost();
 	void ListCameraFaces(bool bOwnerBits=false);
+	// rasterize the mesh into one view (the three passes of SceneRefineCL.cl), and its owner bits if wanted
+	void ProjectMesh(const Camera& camera, const Image8U::Size& size, uint32_t idxImage, bool bOwnerBits);
 	void ListFaceAreas(Mesh::AreaArr& maxAreas);
 	void ComputeNormalFaces();
 	bool ScoreMesh(MeshRefineStep::Terms& terms);
@@ -134,6 +163,8 @@ public:
 		explicit TermsLayout(size_t N) : photoGrad(0), lap(3*N), bilap(6*N), photoCount(9*N), footprint(10*N), sums(11*N), size(11*N+2) {}
 	};
 	uint32_t NumDirections() const { return (uint32_t)pairs.GetSize() * (nAlternatePair == 0 ? 2u : 1u); }
+	// the owner bits of one view: (numFaces+31)/32 words per view, in image order
+	size_t OwnerWords() const { return ((size_t)scene.mesh.faces.GetSize() + 31) / 32; }
 	static void* STCALL PrefetchWorker(void* pData);
 
 protected:
@@ -168,6 +199,7 @@ public:
 	std::shared_ptr<CL::Device> dev;
 	cl_command_queue queue = NULL;
 	cl_program program = NULL;
+	cl_kernel kProjectMeshDepth = NULL, kProjectMeshFace = NULL, kProjectMeshOwners = NULL;
 	cl_kernel kComputeFaceNormal = NULL, kComputeSmoothnessGradient = NULL, kFaceHistogram = NULL, kReduceFaceAreasPair = NULL;
 	bool valid = false;
 	// device memory: the budget, what was allocated so far (never decreased, see the class note), a failed allocation
@@ -184,6 +216,7 @@ public:
 	Buffer vertexVerticesCont, vertexVerticesSizes, vertexVerticesPointers, vertBoundary;
 	Buffer vertexFacesCont, vertexFacesSizes, vertexFacesPointers;
 	Buffer faceHist[2], faceAreas; // ListFaceAreas() scratch: two per-view face histograms and the reduced per-face areas
+	Buffer ownerBits; // per view, one bit per face set iff the face won at least one pixel (OwnerWords() words per view)
 
 	// the next scale's images, prepared by PrefetchImages()' thread while this scale runs
 	HostViewsArr hostViews;
@@ -235,9 +268,9 @@ MeshRefineCL::~MeshRefineCL()
 	}
 	for (Buffer* b: {&vertices, &faces, &faceNormals, &projDepth, &mask, &dirBits, &imageAB, &gradSum, &depthA, &statsBlockSums, &terms,
 			&vertexVerticesCont, &vertexVerticesSizes, &vertexVerticesPointers, &vertBoundary,
-			&vertexFacesCont, &vertexFacesSizes, &vertexFacesPointers, &faceHist[0], &faceHist[1], &faceAreas})
+			&vertexFacesCont, &vertexFacesSizes, &vertexFacesPointers, &faceHist[0], &faceHist[1], &faceAreas, &ownerBits})
 		b->Release();
-	for (cl_kernel k: {kComputeFaceNormal, kComputeSmoothnessGradient, kFaceHistogram, kReduceFaceAreasPair})
+	for (cl_kernel k: {kProjectMeshDepth, kProjectMeshFace, kProjectMeshOwners, kComputeFaceNormal, kComputeSmoothnessGradient, kFaceHistogram, kReduceFaceAreasPair})
 		if (k)
 			clReleaseKernel(k);
 	if (program)
@@ -267,9 +300,12 @@ bool MeshRefineCL::InitKernels()
 		queue = NULL;
 		return false;
 	}
-	program = dev->BuildProgram("-cl-std=CL1.2", kSceneRefineCL, "mesh refinement");
+	program = dev->BuildProgram(String::FormatString("-cl-std=CL1.2 -DBORDER=%d", Refine::Border), kSceneRefineCL, "mesh refinement");
 	if (program == NULL)
 		return false;
+	kProjectMeshDepth = Kernel("ProjectMeshDepth");
+	kProjectMeshFace = Kernel("ProjectMeshFace");
+	kProjectMeshOwners = Kernel("ProjectMeshOwners");
 	kComputeFaceNormal = Kernel("ComputeFaceNormal");
 	kComputeSmoothnessGradient = Kernel("ComputeSmoothnessGradient");
 	kFaceHistogram = Kernel("FaceHistogram");
@@ -590,13 +626,45 @@ void MeshRefineCL::ListVertexFacesPost()
 	termsHost.resize(layout.size);
 }
 
-// upload the current vertices and rasterize the mesh into every view (MeshRefineCUDA::ListCameraFaces)
-void MeshRefineCL::ListCameraFaces(bool /*bOwnerBits*/)
+// upload the current vertices and rasterize the mesh into every view (MeshRefineCUDA::ListCameraFaces); the
+// faces are the ones ListVertexFacesPre() uploaded
+void MeshRefineCL::ListCameraFaces(bool bOwnerBits)
 {
 	ASSERT(views.size() == images.size()); // InitImages() prepared the views
-	Upload(vertices, scene.mesh.vertices.GetData(), sizeof(Vertex)*scene.mesh.vertices.size(), "the vertices");
-	// the rasterization is not ported yet: Scene::RefineMeshCL refuses the refinement before it is called
-	ASSERT(!"the OpenCL rasterization is not implemented");
+	ASSERT(faces.size >= sizeof(Face)*scene.mesh.faces.size());
+	if (!Upload(vertices, scene.mesh.vertices.GetData(), sizeof(Vertex)*scene.mesh.vertices.size(), "the vertices"))
+		return; // Failed()
+	if (bOwnerBits && !Ensure(ownerBits, sizeof(uint32_t)*OwnerWords()*images.size(), "the owner bits"))
+		return;
+	FOREACH(idxImage, images) {
+		const Image& imageData = images[idxImage];
+		if (imageData.IsValid())
+			ProjectMesh(imageData.camera, views[idxImage].size, idxImage, bOwnerBits);
+	}
+}
+
+// pass 1 elects per pixel the nearest depth, pass 2 the lowest face id at that depth, pass 3 the owner bits
+// (see SceneRefineCL.cl); the face map is preset to NO_ID so that no pixel carries the view's previous
+// rasterization forward. No depth map is kept: the kernels that need a pixel's depth recompute it from its face
+void MeshRefineCL::ProjectMesh(const Camera& camera, const Image8U::Size& size, uint32_t idxImage, bool bOwnerBits)
+{
+	View& view = views[idxImage];
+	const size_t area((size_t)size.area());
+	ASSERT(area > 0 && projDepth.size >= sizeof(uint32_t)*area && view.faceMap.size >= sizeof(FIndex)*area);
+	const cl_uint noDepth(0xFFFFFFFFu), noFace(NO_ID), zero(0);
+	CL_CHECK(clEnqueueFillBuffer(queue, projDepth.mem, &noDepth, sizeof(noDepth), 0, sizeof(uint32_t)*area, 0, NULL, NULL));
+	CL_CHECK(clEnqueueFillBuffer(queue, view.faceMap.mem, &noFace, sizeof(noFace), 0, sizeof(FIndex)*area, 0, NULL, NULL));
+	const ClCamera cam(MakeCLCamera(camera, size));
+	const cl_uint numFaces((cl_uint)scene.mesh.faces.GetSize());
+	ASSERT(numFaces > 0);
+	Launch(kProjectMeshDepth, numFaces, vertices.mem, faces.mem, projDepth.mem, cam, numFaces);
+	Launch(kProjectMeshFace, numFaces, vertices.mem, faces.mem, projDepth.mem, view.faceMap.mem, cam, numFaces);
+	if (bOwnerBits) {
+		const size_t numWords(OwnerWords());
+		ASSERT(ownerBits.size >= sizeof(uint32_t)*numWords*(idxImage+1));
+		CL_CHECK(clEnqueueFillBuffer(queue, ownerBits.mem, &zero, sizeof(zero), sizeof(uint32_t)*numWords*idxImage, sizeof(uint32_t)*numWords, 0, NULL, NULL));
+		Launch(kProjectMeshOwners, numFaces, vertices.mem, faces.mem, view.faceMap.mem, ownerBits.mem, (cl_uint)(numWords*idxImage), cam, numFaces);
+	}
 }
 
 // for each face the one projected area the preparation and the decimation both read
@@ -742,10 +810,6 @@ bool Scene::RefineMeshCL(unsigned nResolutionLevel, unsigned nMinResolution, uns
 		refine.ListVertexFacesPre();
 		if (refine.Failed())
 			return false;
-
-		// the rasterization (ListCameraFaces) the preparation needs is not ported yet
-		VERBOSE("error: the rasterization of the OpenCL mesh refinement is not implemented yet");
-		return false;
 
 		PrepareRefineMesh(refine, nMaxFaceArea, nScale == 0 ? fDecimateMesh : 1.f, nCloseHoles, nEnsureEdgeSize);
 		if (refine.Failed())
