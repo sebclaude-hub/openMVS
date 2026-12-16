@@ -940,14 +940,15 @@ bool MeshRefineCL::GrowPools()
 {
 	if (bFailed)
 		return false;
-	ASSERT(!scaleAreas.empty());
-	const std::vector<float> futureAreas(scaleAreas.begin()+1, scaleAreas.end());
+	ASSERT(!scaleAreas.empty() && scaleAreas.front() == 1.f);
 	size_t numAdjacent(0), numIncident(0);
 	for (const Mesh::VertexIdxArr& verts: scene.mesh.vertexVertices)
 		numAdjacent += verts.size();
 	for (const Mesh::FaceIdxArr& vfaces: scene.mesh.vertexFaces)
 		numIncident += vfaces.size();
-	const size_t reserve(MeshGrowth(MeshBuffers(scene.mesh.faces.size(), scene.mesh.vertices.size(), numAdjacent, numIncident), futureAreas));
+	// this scale's mesh first (ratio 1: its buffers allocated only later, like the face normals in ScoreMesh, are not
+	// there yet), then the next scales'; without it the last scale's pools took what its own mesh still needed
+	const size_t reserve(MeshGrowth(MeshBuffers(scene.mesh.faces.size(), scene.mesh.vertices.size(), numAdjacent, numIncident), scaleAreas));
 	uint32_t numFaceMaps, numImages;
 	PoolSlots(reserve, numFaceMaps, numImages);
 	uint32_t testFaceMaps, testImages;
@@ -967,7 +968,7 @@ bool MeshRefineCL::GrowPools()
 	while ((uint32_t)imageSlots.size() < numImages)
 		if (!AddImageSlot())
 			return false;
-	VERBOSE("OpenCL mesh refinement: %u face-map and %u image slots for %u views%s, %.2f of %.2f GB allocated, %.2f GB kept for the next scales",
+	VERBOSE("OpenCL mesh refinement: %u face-map and %u image slots for %u views%s, %.2f of %.2f GB allocated, %.2f GB kept for the meshes of this and the next scales",
 		numFaceMaps, numImages, NumValidViews(), testFaceMaps > 0 || testImages > 0 ? " (OPENMVS_OPENCL_TEST_REFINE_SLOTS)" : "",
 		(double)allocated/(1024*1024*1024), (double)budget/(1024*1024*1024), (double)reserve/(1024*1024*1024));
 	return true;
