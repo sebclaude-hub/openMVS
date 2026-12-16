@@ -285,6 +285,9 @@ protected:
 	// test only: the face-map and image slots OPENMVS_OPENCL_TEST_REFINE_SLOTS asks for ("faces[,images]", 0 none;
 	// the images as many as the face maps if not given), at least 2 each
 	static void TestSlots(uint32_t& numFaceMaps, uint32_t& numImages);
+	// test only: the capacity of the big-face list OPENMVS_OPENCL_TEST_REFINE_BIGLIST asks for (0..BigListCapacity,
+	// e.g. 0 or a few to take the overflow paths), else BigListCapacity
+	static uint32_t TestBigListCapacity();
 
 public:
 	const float weightRegularity; // a scalar regularity weight to balance between photo-consistency and regularization terms
@@ -308,6 +311,7 @@ public:
 	cl_command_queue queue = NULL;
 	cl_program program = NULL;
 	cl_kernel kVertexOutcodes = NULL, kListFaceCandidates = NULL, kProjectMeshDepth = NULL, kProjectMeshFace = NULL, kProjectMeshOwners = NULL;
+	cl_kernel kProjectMeshDepthBig = NULL, kProjectMeshFaceBig = NULL, kProjectMeshOwnersBig = NULL, kAccumulateFacePhotoBig = NULL;
 	cl_kernel kComputeFaceNormal = NULL, kComputeSmoothnessGradient = NULL, kFaceHistogram = NULL, kReduceFaceAreasPair = NULL;
 	cl_kernel kCountOwners = NULL, kScanViewCounts = NULL, kCompactOwners = NULL, kCountOwnerTiles = NULL, kScanOwnerTiles = NULL, kScatterOwnerTiles = NULL;
 	cl_kernel kFaceDepth = NULL, kPixelRays = NULL, kImageMeshWarp = NULL, kComputeWindowStats = NULL, kAccumulateFacePhoto = NULL;
@@ -331,6 +335,12 @@ public:
 	Buffer faceList, faceListCount, vertexOutcodes;
 	// the work-items of the passes over the face list (each loops over the list with this stride)
 	static constexpr size_t RasterGrid = 65536;
+	// the faces too large for one work-item (BIG_FACE_AREA of SceneRefineCL.cl), listed by a rasterizer pass or the
+	// accumulation for their Big kernel, and their number; the list holds BigListCapacity faces (more fall back to
+	// one work-item each, see ProjectMeshDepth), the Big kernels run BigGroups work-groups of 64
+	Buffer bigList, bigCount;
+	static constexpr size_t BigListCapacity = 65536, BigGroups = 64;
+	uint32_t bigCapacity = 0; // what the kernels are told: BigListCapacity, or OPENMVS_OPENCL_TEST_REFINE_BIGLIST
 	Buffer statsBlockSums; // 2 floats per window-statistics block of every pair-direction of one evaluation
 	Buffer terms; // the raw per-vertex terms of one evaluation (TermsLayout), downloaded at once into termsHost
 	std::vector<float> termsHost;
@@ -414,14 +424,14 @@ MeshRefineCL::~MeshRefineCL()
 		faceMap.Release();
 	for (ImageSlot& slot: imageSlots)
 		slot.Release();
-	for (Buffer* b: {&vertices, &vertexOutcodes, &faces, &faceNormals, &projDepth, &mask, &dirBits, &imageAB, &gradSum, &depthA, &raysA, &faceList, &faceListCount, &statsBlockSums, &terms,
+	for (Buffer* b: {&vertices, &vertexOutcodes, &faces, &faceNormals, &projDepth, &mask, &dirBits, &imageAB, &gradSum, &depthA, &raysA, &faceList, &faceListCount, &bigList, &bigCount, &statsBlockSums, &terms,
 			&vertexVerticesCont, &vertexVerticesSizes, &vertexVerticesPointers, &vertBoundary,
 			&vertexFacesCont, &vertexFacesSizes, &vertexFacesPointers, &faceHist[0], &faceHist[1], &faceAreas, &ownerBits,
 			&ownerCounts, &ownerOffsets, &ownerList, &ownerListSorted, &ownerTiles, &cameras, &faceAcc, &facePixels, &faceFoot, &dirWord, &vertexCount})
 		b->Release();
 	for (cl_kernel k: {kVertexOutcodes, kListFaceCandidates, kProjectMeshDepth, kProjectMeshFace, kProjectMeshOwners, kComputeFaceNormal, kComputeSmoothnessGradient, kFaceHistogram, kReduceFaceAreasPair,
 			kCountOwners, kScanViewCounts, kCompactOwners, kCountOwnerTiles, kScanOwnerTiles, kScatterOwnerTiles, kFaceDepth, kPixelRays, kImageMeshWarp, kComputeWindowStats, kAccumulateFacePhoto,
-			kReduceBlockSums, kGatherVertexPhoto})
+			kReduceBlockSums, kGatherVertexPhoto, kProjectMeshDepthBig, kProjectMeshFaceBig, kProjectMeshOwnersBig, kAccumulateFacePhotoBig})
 		if (k)
 			clReleaseKernel(k);
 	if (program)
@@ -461,6 +471,9 @@ bool MeshRefineCL::InitKernels()
 	kProjectMeshDepth = Kernel("ProjectMeshDepth");
 	kProjectMeshFace = Kernel("ProjectMeshFace");
 	kProjectMeshOwners = Kernel("ProjectMeshOwners");
+	kProjectMeshDepthBig = Kernel("ProjectMeshDepthBig");
+	kProjectMeshFaceBig = Kernel("ProjectMeshFaceBig");
+	kProjectMeshOwnersBig = Kernel("ProjectMeshOwnersBig");
 	kComputeFaceNormal = Kernel("ComputeFaceNormal");
 	kComputeSmoothnessGradient = Kernel("ComputeSmoothnessGradient");
 	kFaceHistogram = Kernel("FaceHistogram");
@@ -476,6 +489,7 @@ bool MeshRefineCL::InitKernels()
 	kImageMeshWarp = Kernel("ImageMeshWarp");
 	kComputeWindowStats = Kernel("ComputeWindowStats");
 	kAccumulateFacePhoto = Kernel("AccumulateFacePhoto");
+	kAccumulateFacePhotoBig = Kernel("AccumulateFacePhotoBig");
 	kReduceBlockSums = Kernel("ReduceBlockSums");
 	kGatherVertexPhoto = Kernel("GatherVertexPhoto");
 	// the budget: the free memory now less what the depth-map workers leave unused (SceneDensify.cpp)
@@ -616,6 +630,12 @@ void MeshRefineCL::TestSlots(uint32_t& numFaceMaps, uint32_t& numImages)
 			numImages = MAXF(numImages, 2u);
 	}
 }
+uint32_t MeshRefineCL::TestBigListCapacity()
+{
+	if (const char* const test = getenv("OPENMVS_OPENCL_TEST_REFINE_BIGLIST"))
+		return (uint32_t)MINF(std::strtoul(test, NULL, 10), (unsigned long)BigListCapacity);
+	return (uint32_t)BigListCapacity;
+}
 uint32_t MeshRefineCL::NumValidViews() const
 {
 	uint32_t numValid(0);
@@ -642,8 +662,9 @@ size_t MeshRefineCL::DeviceMemoryEstimate() const
 	// two slots of each pool, each for the largest view at the finest scale
 	bytes += 2 * maxArea * (sizeof(FIndex) + sizeof(float)*NumImagePlanes());
 	// the scratch of the largest view (depth bits 4, mask 1, direction bits 4, imageAB 4, sums 4, depth 4, face list 4 bytes;
-	// the reference rays, one float per column and row, are negligible)
+	// the reference rays, one float per column and row, are negligible), and the big-face list
 	bytes += maxArea * 25;
+	bytes += (BigListCapacity + 1) * sizeof(uint32_t);
 	bytes += (maxArea / (16*16) + 1) * 2*sizeof(float) * NumDirections();
 	// the input mesh during the preparation of the first scale: vertices and their outcodes, faces, the face histograms and areas
 	bytes += (double)scene.mesh.vertices.size() * (sizeof(Vertex) + sizeof(uint8_t)) +
@@ -817,8 +838,11 @@ bool MeshRefineCL::UploadImages()
 		!Ensure(depthA, sizeof(float)*area, "the reference depth map") ||
 		!Ensure(raysA, sizeof(float)*(slotSize.width + slotSize.height), "the reference rays") ||
 		!Ensure(faceList, sizeof(uint32_t)*area, "the face list") ||
-		!Ensure(faceListCount, sizeof(uint32_t), "the face list"))
+		!Ensure(faceListCount, sizeof(uint32_t), "the face list") ||
+		!Ensure(bigList, sizeof(uint32_t)*BigListCapacity, "the big-face list") ||
+		!Ensure(bigCount, sizeof(uint32_t), "the big-face list"))
 		return false;
+	bigCapacity = TestBigListCapacity();
 	// one slot per 16x16 block of the window-statistics grid per pair-direction (an upper bound, see CUDA)
 	const size_t maxBlocks(((size_t)slotSize.width + 15)/16 * (((size_t)slotSize.height + 15)/16));
 	if (!Ensure(statsBlockSums, sizeof(float)*2*maxBlocks*NumDirections(), "the window statistics"))
@@ -1171,6 +1195,7 @@ void MeshRefineCL::ProjectMesh(uint32_t idxImage, cl_mem faceMap, bool bOwnerBit
 	CL_CHECK(clEnqueueFillBuffer(queue, projDepth.mem, &noDepth, sizeof(noDepth), 0, sizeof(uint32_t)*area, 0, NULL, NULL));
 	CL_CHECK(clEnqueueFillBuffer(queue, faceMap, &noFace, sizeof(noFace), 0, sizeof(FIndex)*area, 0, NULL, NULL));
 	CL_CHECK(clEnqueueFillBuffer(queue, faceListCount.mem, &zero, sizeof(zero), 0, sizeof(zero), 0, NULL, NULL));
+	CL_CHECK(clEnqueueFillBuffer(queue, bigCount.mem, &zero, sizeof(zero), 0, sizeof(zero), 0, NULL, NULL));
 	const ClCamera cam(MakeCLCamera(images[idxImage].camera, size));
 	const cl_uint numFaces((cl_uint)scene.mesh.faces.GetSize());
 	ASSERT(numFaces > 0);
@@ -1180,14 +1205,23 @@ void MeshRefineCL::ProjectMesh(uint32_t idxImage, cl_mem faceMap, bool bOwnerBit
 	ASSERT(vertexOutcodes.size >= sizeof(uint8_t)*numVertices);
 	Launch(kVertexOutcodes, numVertices, vertices.mem, vertexOutcodes.mem, cam, numVertices);
 	Launch(kListFaceCandidates, numFaces, faces.mem, vertexOutcodes.mem, faceList.mem, faceListCount.mem, listCapacity, numFaces);
-	Launch(kProjectMeshDepth, listItems, vertices.mem, faces.mem, projDepth.mem, faceList.mem, faceListCount.mem, listCapacity, cam, numFaces);
-	Launch(kProjectMeshFace, listItems, vertices.mem, faces.mem, projDepth.mem, faceMap, faceList.mem, faceListCount.mem, listCapacity, cam, numFaces);
+	// each pass, then its Big kernel over the big faces pass 1 listed
+	const size_t bigItems(BigGroups*64); // 64 = RASTER_GROUP, the work-group of Launch
+	Launch(kProjectMeshDepth, listItems, vertices.mem, faces.mem, projDepth.mem, faceList.mem, faceListCount.mem, listCapacity,
+		bigList.mem, bigCount.mem, bigCapacity, cam, numFaces);
+	Launch(kProjectMeshDepthBig, bigItems, vertices.mem, faces.mem, projDepth.mem, bigList.mem, bigCount.mem, bigCapacity, cam);
+	Launch(kProjectMeshFace, listItems, vertices.mem, faces.mem, projDepth.mem, faceMap, faceList.mem, faceListCount.mem, listCapacity,
+		bigCount.mem, bigCapacity, cam, numFaces);
+	Launch(kProjectMeshFaceBig, bigItems, vertices.mem, faces.mem, projDepth.mem, faceMap, bigList.mem, bigCount.mem, bigCapacity, cam);
 	if (bOwnerBits) {
 		const size_t numWords(OwnerWords());
 		ASSERT(ownerBits.size >= sizeof(uint32_t)*numWords*(idxImage+1));
 		CL_CHECK(clEnqueueFillBuffer(queue, ownerBits.mem, &zero, sizeof(zero), sizeof(uint32_t)*numWords*idxImage, sizeof(uint32_t)*numWords, 0, NULL, NULL));
-		Launch(kProjectMeshOwners, listItems, vertices.mem, faces.mem, faceMap, ownerBits.mem, (cl_uint)(numWords*idxImage),
-			faceList.mem, faceListCount.mem, listCapacity, cam, numFaces);
+		const cl_uint ownerOffset((cl_uint)(numWords*idxImage));
+		Launch(kProjectMeshOwners, listItems, vertices.mem, faces.mem, faceMap, ownerBits.mem, ownerOffset,
+			faceList.mem, faceListCount.mem, listCapacity, bigCount.mem, bigCapacity, cam, numFaces);
+		Launch(kProjectMeshOwnersBig, bigItems, vertices.mem, faces.mem, faceMap, ownerBits.mem, ownerOffset,
+			bigList.mem, bigCount.mem, bigCapacity, cam);
 	}
 	Flush();
 }
@@ -1494,9 +1528,15 @@ void MeshRefineCL::AccumulateView(uint32_t idxImageA)
 	}
 	#endif
 	const View& viewA = views[idxImageA];
+	const ClCamera camA(MakeCLCamera(images[idxImageA].camera, viewA.size));
+	const cl_mem faceMap(FaceMap(idxImageA));
+	const cl_uint zero(0);
+	CL_CHECK(clEnqueueFillBuffer(queue, bigCount.mem, &zero, sizeof(zero), 0, sizeof(zero), 0, NULL, NULL));
 	Launch(kAccumulateFacePhoto, scene.mesh.faces.size(), vertices.mem, faces.mem, ownerListSorted.mem, ownerOffsets.mem, ownerParts,
-		FaceMap(idxImageA), gradSum.mem, dirBits.mem, faceAcc.mem, facePixels.mem, faceFoot.mem,
-		dirWord.mem, vertexCount.mem, MakeCLCamera(images[idxImageA].camera, viewA.size));
+		faceMap, gradSum.mem, dirBits.mem, faceAcc.mem, facePixels.mem, faceFoot.mem,
+		dirWord.mem, vertexCount.mem, bigList.mem, bigCount.mem, bigCapacity, camA);
+	Launch(kAccumulateFacePhotoBig, BigGroups*64, vertices.mem, faces.mem, bigList.mem, bigCount.mem, bigCapacity,
+		faceMap, gradSum.mem, dirBits.mem, faceAcc.mem, facePixels.mem, faceFoot.mem, dirWord.mem, vertexCount.mem, camA);
 	Flush();
 }
 /*----------------------------------------------------------------*/
