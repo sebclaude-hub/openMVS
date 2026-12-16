@@ -178,7 +178,8 @@ public:
 	bool Failed() const { return bFailed; }
 
 	bool InitKernels();
-	// the device memory the refinement needs at least (two slots of each pool, the keep-masks, the per-pixel
+	// the device memory the refinement needs at least (two slots of each pool, the keep-masks of the views that may
+	// have one (MayHaveKeepMask) at the finest size, the per-pixel
 	// scratch and the window statistics of the finest scale, the input mesh during the preparation of the first
 	// scale), and the budget it may use (the free memory less a twentieth of the device and 64MB, as the depth-map
 	// workers). The evaluation's buffers (about 100 bytes per face of the prepared mesh: normals, accumulators,
@@ -192,6 +193,9 @@ public:
 
 	// the size of a view at the finest scale (scale 1): the size PrepareRefineImage loads the image at
 	Image8U::Size FinestSize(const Image& imageData) const;
+	// whether PrepareRefineImageMask may give the view a keep-mask (DepthEstimatorBase::ImportIgnoreMask): the image
+	// is undistorted on read, or a mask label is ignored and the view has a mask (in the scene or as a file)
+	static bool MayHaveKeepMask(const Image& imageData);
 	// the images of a scale; areas: the image area of this scale and of each next one relative to this one (1 first)
 	bool InitImages(float scale, float sigma, const std::vector<float>& areas);
 	void PrefetchImages(float scale, float sigma);
@@ -657,7 +661,8 @@ size_t MeshRefineCL::DeviceMemoryEstimate() const
 		const unsigned imageSize(imageData.RecomputeMaxResolution(level, nMinResolution));
 		const double s((double)imageSize / MAXF(imageData.width, imageData.height));
 		const double area((double)imageData.width*s * (double)imageData.height*s);
-		bytes += area * sizeof(uint8_t); // keep-mask at the finest scale
+		if (MayHaveKeepMask(imageData))
+			bytes += area * sizeof(uint8_t); // keep-mask at the finest scale
 		maxArea = MAXF(maxArea, area);
 	}
 	// two slots of each pool, each for the largest view at the finest scale
@@ -773,14 +778,22 @@ Image8U::Size MeshRefineCL::FinestSize(const Image& imageData) const
 	Image imageCopy(imageData);
 	imageCopy.image.release();
 	if (!imageCopy.ReloadImage(scene.platforms, imageSize, false))
-		return Image8U::Size(0,0); // PrepareRefineImage has loaded it, so only a file changed meanwhile: sized per scale then
+		return Image8U::Size(0,0); // PrepareRefineImage has loaded it, so only a file changed meanwhile: UploadImages
+		                           // sizes for this scale's view then, and fails a later scale whose view is larger
 	return Image8U::Size((int)imageCopy.width, (int)imageCopy.height);
+}
+
+bool MeshRefineCL::MayHaveKeepMask(const Image& imageData)
+{
+	return imageData.IsUndistortedOnRead() ||
+		(OPTREFINE::nIgnoreMaskLabel >= 0 && (!imageData.mask.empty() || File::isFile(imageData.GetMaskFileName())));
 }
 
 // the device half: the views of the new scale (their images stay on the host until a pass needs them), the
 // keep-masks, the first two slots of each pool, the per-pixel scratch of the largest view, and the working size
-// and camera PrepareImages() derived applied to the scene's Image. The slots and the scratch are sized at the
-// first scale for the finest one (FinestSize, before the scene's Image takes the working size), so they never grow
+// and camera PrepareImages() derived applied to the scene's Image. The keep-masks, the slots and the scratch are
+// sized at the first scale for the finest one (FinestSize, before the scene's Image takes the working size), so
+// they never grow, and the pools are sized beside them
 bool MeshRefineCL::UploadImages()
 {
 	const HostViewsArr& hosts = hostViews[hostCur];
@@ -814,7 +827,8 @@ bool MeshRefineCL::UploadImages()
 			Image8U keepBytes;
 			host.keepMask.copyTo(keepBytes);
 			ASSERT(keepBytes.isContinuous());
-			if (!Upload(view.keepMask, keepBytes.ptr(), keepBytes.total(), "a keep-mask"))
+			if (!Ensure(view.keepMask, MAXF((size_t)view.finestSize.area(), keepBytes.total()), "a keep-mask") ||
+				!Upload(view.keepMask, keepBytes.ptr(), keepBytes.total(), "a keep-mask"))
 				return false;
 		}
 		maxSize.width = MAXF(maxSize.width, MAXF(size.width, view.finestSize.width));
