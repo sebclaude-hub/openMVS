@@ -791,16 +791,17 @@ inline float3 TableRay(__global const float* restrict rays, const int width, con
 }
 
 // the images are sampled with texel centres at integer+0.5 (CUDA's tex2D with non-normalised coordinates), the
-// CPU's TImage::sample at integers: the callers add 0.5
+// CPU's TImage::sample at integers: the callers add 0.5. A view's image fills the top-left corner of its slot
+// (SceneRefineCL.cpp, ImageSlot), the camera has its size; every sample lies at least BORDER-0.5 pixels inside
+// the view (ImageMeshWarp's border rule), so the clamp never reaches the slot's edge
 #if HW_FILTER
 __constant sampler_t linearSampler = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_LINEAR;
-#define SAMPLE(img, sx, sy) read_imagef(img, linearSampler, (float2)((sx), (sy))).x
+#define SAMPLE(img, cam, sx, sy) read_imagef(img, linearSampler, (float2)((sx), (sy))).x
 #else
 // bilinear interpolation in software, the texel indices clamped to the view like the hardware's
 // CLK_ADDRESS_CLAMP_TO_EDGE (PatchMatchCL.cl's Bilinear)
-inline float Bilinear(__read_only image2d_t img, const float x, const float y)
+inline float Bilinear(__read_only image2d_t img, const int w, const int h, const float x, const float y)
 {
-	const int w = get_image_width(img), h = get_image_height(img);
 	float xb = x - 0.5f, yb = y - 0.5f;
 	xb = xb > -1.f ? (xb < (float)w ? xb : (float)w) : -1.f;
 	yb = yb > -1.f ? (yb < (float)h ? yb : (float)h) : -1.f;
@@ -815,7 +816,7 @@ inline float Bilinear(__read_only image2d_t img, const float x, const float y)
 	const float bottom = (1.f - a) * t01 + a * t11;
 	return (1.f - b) * top + b * bottom;
 }
-#define SAMPLE(img, sx, sy) Bilinear(img, (sx), (sy))
+#define SAMPLE(img, cam, sx, sy) Bilinear(img, (cam)->width, (cam)->height, (sx), (sy))
 #endif
 
 // ImageMeshWarp: one work-item per pixel of A, image B warped into A through the mesh, and the mask of the
@@ -864,7 +865,7 @@ __kernel void ImageMeshWarp(
 				if (idxFaceB != NO_ID &&
 					PixelDepth(vertices, faces, idxFaceB, &camB, tapX, tapY)*1.0002f >= pz &&
 					(!hasKeepB || keepB[tapIdxB])) {
-					convergePix = SAMPLE(imageB, xB + 0.5f, yB + 0.5f);
+					convergePix = SAMPLE(imageB, &camB, xB + 0.5f, yB + 0.5f);
 					convergeMask = 1;
 				}
 			}
@@ -919,10 +920,10 @@ inline void ZnccAndDerivative(const WindowStats* s, const float n, const float p
 	*dzncc = -(*conf)*dZ*div_cr((float)WINDOW_AREA, n);
 }
 
-// one texel of an image, 0 outside it (the CPU's MeshRefine::BilinearGradient convention)
-inline float TexelOrZero(__read_only image2d_t img, const int x, const int y)
+// one texel of a view's image, 0 outside the view (the CPU's MeshRefine::BilinearGradient convention)
+inline float TexelOrZero(__read_only image2d_t img, const Camera* cam, const int x, const int y)
 {
-	if (x < 0 || x >= get_image_width(img) || y < 0 || y >= get_image_height(img))
+	if (x < 0 || x >= cam->width || y < 0 || y >= cam->height)
 		return 0.f;
 	return read_imagef(img, (int2)(x, y)).x;
 }
@@ -963,19 +964,19 @@ inline bool ComputePhotoPixel(const float3 camRay, const float depth, const floa
 	float dx, dy;
 	if (gradMode == 1) {
 		const float u = projB.x + 0.5f, v = projB.y + 0.5f;
-		dx = 0.5f*(SAMPLE(imageB, u + 1.f, v) - SAMPLE(imageB, u - 1.f, v));
-		dy = 0.5f*(SAMPLE(imageB, u, v + 1.f) - SAMPLE(imageB, u, v - 1.f));
+		dx = 0.5f*(SAMPLE(imageB, camB, u + 1.f, v) - SAMPLE(imageB, camB, u - 1.f, v));
+		dy = 0.5f*(SAMPLE(imageB, camB, u, v + 1.f) - SAMPLE(imageB, camB, u, v - 1.f));
 	} else if (gradMode == 3) {
 		// the derivative of the bilinear interpolant from the four texels around the point
 		const int x0 = (int)floor(projB.x), y0 = (int)floor(projB.y);
 		const float fx = projB.x - (float)x0, fy = projB.y - (float)y0;
-		const float v00 = TexelOrZero(imageB, x0, y0), v01 = TexelOrZero(imageB, x0+1, y0);
-		const float v10 = TexelOrZero(imageB, x0, y0+1), v11 = TexelOrZero(imageB, x0+1, y0+1);
+		const float v00 = TexelOrZero(imageB, camB, x0, y0), v01 = TexelOrZero(imageB, camB, x0+1, y0);
+		const float v10 = TexelOrZero(imageB, camB, x0, y0+1), v11 = TexelOrZero(imageB, camB, x0+1, y0+1);
 		dx = (1.f - fy)*(v01 - v00) + fy*(v11 - v10);
 		dy = (1.f - fx)*(v10 - v00) + fx*(v11 - v01);
 	} else {
-		dx = SAMPLE(gradXB, projB.x + 0.5f, projB.y + 0.5f);
-		dy = SAMPLE(gradYB, projB.x + 0.5f, projB.y + 0.5f);
+		dx = SAMPLE(gradXB, camB, projB.x + 0.5f, projB.y + 0.5f);
+		dy = SAMPLE(gradYB, camB, projB.x + 0.5f, projB.y + 0.5f);
 	}
 	// 3D gradient = dzncc * J^T * [dx, dy], projected along the view direction and scaled by 1/dot(viewDir, normal)
 	const float3 grad = dz*(dx*dudX + dy*dvdX);
