@@ -200,7 +200,8 @@ public:
 	// more slots in the pools, from what the budget leaves after this scale's mesh and what the next scales' meshes
 	// may add (their area relative to this scale's, scaleAreas): the face maps two thirds of the slots, the images
 	// one third (a missing face map costs about four times a missing image, ENTWURF 10.13a), each at most one per
-	// valid view; reported in the log
+	// valid view, the pools together never past the budget less that reserve; reported in the log. false (reported,
+	// Failed()) if the reserve does not fit beside what is allocated already
 	bool GrowPools();
 	// one more image slot (its image, and its gradients in the stencil modes 0 and 2)
 	bool AddImageSlot();
@@ -981,9 +982,23 @@ bool MeshRefineCL::GrowPools()
 		numFaceMaps = MINF(numFaceMaps, testFaceMaps);
 	if (testImages > 0)
 		numImages = MINF(numImages, testImages);
-	// the slots only grow
-	numFaceMaps = MAXF(numFaceMaps, (uint32_t)faceMaps.size());
-	numImages = MAXF(numImages, (uint32_t)imageSlots.size());
+	// the meshes must fit beside the slots there are, which never shrink: else fail now, before this scale's
+	// evaluations, rather than at an allocation of a later scale
+	if (allocated + reserve > budget) {
+		VERBOSE("error: the OpenCL mesh refinement does not fit the device memory: the meshes of this and the next scales need %.2f GB, %.2f of %.2f GB are allocated",
+			(double)reserve/(1024*1024*1024), (double)allocated/(1024*1024*1024), (double)budget/(1024*1024*1024));
+		bFailed = true;
+		return false;
+	}
+	// the slots only grow, each pool towards its share, and only into what the budget leaves beside the reserve:
+	// PoolSlots shares the slots there are anew, so a pool may already hold more than its share, and the other one
+	// must not take the whole share then (images first, then face maps)
+	size_t freeBytes(budget - allocated - reserve);
+	const uint32_t addImages(MINF(numImages > (uint32_t)imageSlots.size() ? numImages - (uint32_t)imageSlots.size() : 0u, (uint32_t)(freeBytes / ImageSlotBytes())));
+	freeBytes -= addImages * ImageSlotBytes();
+	const uint32_t addFaceMaps(MINF(numFaceMaps > (uint32_t)faceMaps.size() ? numFaceMaps - (uint32_t)faceMaps.size() : 0u, (uint32_t)(freeBytes / FaceMapSlotBytes())));
+	numFaceMaps = (uint32_t)faceMaps.size() + addFaceMaps;
+	numImages = (uint32_t)imageSlots.size() + addImages;
 	faceMaps.resize(numFaceMaps);
 	for (Buffer& faceMap: faceMaps)
 		if (!Ensure(faceMap, FaceMapSlotBytes(), "a face map"))
