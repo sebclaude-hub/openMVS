@@ -223,7 +223,8 @@ public:
 	// one more image slot (its image, and its gradients in the stencil modes 0 and 2)
 	bool AddImageSlot();
 	// per buffer sized for the mesh its size now and the bytes a mesh of these counts needs in it
-	std::vector<std::pair<size_t,size_t>> MeshBuffers(size_t numFaces, size_t numVertices, size_t numAdjacent, size_t numIncident) const;
+	// the buffers of a mesh (current size, need); bOrdered: with the spatial face order (the prepared meshes)
+	std::vector<std::pair<size_t,size_t>> MeshBuffers(size_t numFaces, size_t numVertices, size_t numAdjacent, size_t numIncident, bool bOrdered = true) const;
 	// the bytes these buffers add if they grow to their need times each ratio in turn (a growing buffer leaves its
 	// old self allocated, see the class note)
 	static size_t MeshGrowth(std::vector<std::pair<size_t,size_t>> buffers, const std::vector<float>& ratios);
@@ -353,6 +354,11 @@ public:
 	// the rasterizer's list of the faces a view keeps (one word per pixel of the largest view; a longer list
 	// overflows, and the passes run over all faces) and its length
 	Buffer faceList, faceListCount, vertexOutcodes;
+	// whether faceHist[0] holds the current faces in the spatial order ListFaceCandidates lists them in and
+	// faceHist[1] their ids (SpatialFaceOrder): set for the final mesh of every scale (ListVertexFacesPost), whose
+	// rasterizations are the evaluations', in the histograms ListFaceAreas needs only during the preparation (sized
+	// for the input mesh, usually several times the prepared one); the meshes of the preparation are listed in id order
+	bool bFacesOrdered = false;
 	// the work-items of the passes over the face list (each loops over the list with this stride)
 	static constexpr size_t RasterGrid = 65536;
 	// the faces too large for one work-item (BIG_FACE_AREA of SceneRefineCL.cl), listed by a rasterizer pass or the
@@ -366,7 +372,9 @@ public:
 	std::vector<float> termsHost;
 	Buffer vertexVerticesCont, vertexVerticesSizes, vertexVerticesPointers, vertBoundary;
 	Buffer vertexFacesCont, vertexFacesSizes, vertexFacesPointers;
-	Buffer faceHist[2], faceAreas; // ListFaceAreas() scratch: two per-view face histograms and the reduced per-face areas
+	// ListFaceAreas() scratch: two per-view face histograms and the reduced per-face areas; between the preparations
+	// the histograms hold the spatial face order (bFacesOrdered)
+	Buffer faceHist[2], faceAreas;
 	Buffer ownerBits; // per view, one bit per face set iff the face won at least one pixel (OwnerWords() words per view)
 	// the owner list of the reference view of the running group (see CountOwners in SceneRefineCL.cl): the counts
 	// of its runs of owner words, their offsets (ownerParts+1, the last the length), the compacted list, the list
@@ -769,7 +777,7 @@ size_t MeshRefineCL::FirstMeshBytes(const std::vector<float>& ratios) const
 {
 	const size_t numFaces(scene.mesh.faces.size()), numVertices(scene.mesh.vertices.size());
 	std::vector<std::pair<size_t,size_t>> buffers(MeshBuffers(preparedFaces, preparedVertices, 6*preparedVertices, 3*preparedFaces));
-	const std::vector<std::pair<size_t,size_t>> input(MeshBuffers(numFaces, numVertices, 6*numVertices, 3*numFaces));
+	const std::vector<std::pair<size_t,size_t>> input(MeshBuffers(numFaces, numVertices, 6*numVertices, 3*numFaces, false));
 	size_t bytes(0);
 	for (const size_t b: {0, 1, 2, 4, 5, 6}) { // vertices, outcodes, faces, the histograms and the areas (MeshBuffers)
 		buffers[b].first = input[b].second;
@@ -1017,14 +1025,14 @@ bool MeshRefineCL::UploadImages()
 	return true;
 }
 
-std::vector<std::pair<size_t,size_t>> MeshRefineCL::MeshBuffers(size_t numFaces, size_t numVertices, size_t numAdjacent, size_t numIncident) const
+std::vector<std::pair<size_t,size_t>> MeshRefineCL::MeshBuffers(size_t numFaces, size_t numVertices, size_t numAdjacent, size_t numIncident, bool bOrdered) const
 {
 	const TermsLayout layout(numVertices);
 	std::vector<std::pair<size_t,size_t>> buffers;
 	const auto add = [&](const Buffer& buffer, size_t need) { buffers.emplace_back(buffer.size, need); };
 	add(vertices, sizeof(Vertex)*numVertices); add(vertexOutcodes, numVertices);
 	add(faces, sizeof(Face)*numFaces); add(faceNormals, sizeof(Point3f)*numFaces);
-	add(faceHist[0], sizeof(uint32_t)*numFaces); add(faceHist[1], sizeof(uint32_t)*numFaces); add(faceAreas, sizeof(uint16_t)*numFaces);
+	add(faceHist[0], (bOrdered ? sizeof(Face) : sizeof(uint32_t))*numFaces); add(faceHist[1], sizeof(uint32_t)*numFaces); add(faceAreas, sizeof(uint16_t)*numFaces);
 	add(terms, sizeof(float)*layout.size); add(dirWord, sizeof(uint32_t)*numVertices); add(vertexCount, sizeof(uint32_t)*numVertices);
 	add(faceAcc, sizeof(float)*3*numFaces); add(facePixels, sizeof(float)*numFaces); add(faceFoot, sizeof(float)*numFaces);
 	add(ownerBits, sizeof(uint32_t)*((numFaces + 31) / 32)*images.size()); add(ownerList, sizeof(uint32_t)*numFaces); add(ownerListSorted, sizeof(uint32_t)*numFaces);
@@ -1125,11 +1133,76 @@ bool MeshRefineCL::GrowPools()
 	return true;
 }
 
+// every face id once, ordered along a Morton curve through the face centroids (10 bits per axis over the bounding
+// cube of the vertices, ties in id order): the rasterizer's passes read the three vertices of each face, and the
+// meshes come out of the preparation with their vertex ids scattered over the whole buffer (a wave of 64 faces in
+// id order touches ~140-210 distinct cache lines of the vertices, ~50-60 in this order). Only the order in which
+// the faces are listed changes, never an id, and every pass writes with atomic min/or, so the face maps and owner
+// bits are the same as in id order. Least significant digit radix sort in two passes of 15 bits.
+static void SpatialFaceOrder(const Mesh& mesh, std::vector<uint32_t>& order)
+{
+	const size_t numFaces(mesh.faces.size());
+	order.resize(numFaces);
+	if (numFaces == 0)
+		return;
+	Point3f ptMin(mesh.vertices.front()), ptMax(ptMin);
+	for (const Mesh::Vertex& X: mesh.vertices) {
+		ptMin.x = MINF(ptMin.x, X.x); ptMin.y = MINF(ptMin.y, X.y); ptMin.z = MINF(ptMin.z, X.z);
+		ptMax.x = MAXF(ptMax.x, X.x); ptMax.y = MAXF(ptMax.y, X.y); ptMax.z = MAXF(ptMax.z, X.z);
+	}
+	const float extent(MAXF(ptMax.x - ptMin.x, MAXF(ptMax.y - ptMin.y, ptMax.z - ptMin.z)));
+	const float toCell(extent > 0 && std::isfinite(extent) ? 1023.f / extent : 0.f);
+	const auto quantize = [&](float v, float v0) -> uint32_t {
+		const float q((v - v0) * toCell);
+		return q >= 0.f && q <= 1023.f ? (uint32_t)q : 0u; // a non-finite coordinate goes to cell 0
+	};
+	const auto spread = [](uint32_t x) -> uint32_t { // the 10 bits of x to every third bit
+		x = (x | (x << 16)) & 0x030000FFu;
+		x = (x | (x << 8)) & 0x0300F00Fu;
+		x = (x | (x << 4)) & 0x030C30C3u;
+		x = (x | (x << 2)) & 0x09249249u;
+		return x;
+	};
+	std::vector<uint64_t> keys(numFaces), tmp(numFaces);
+	#ifdef MESHCLOPT_USE_OPENMP
+	#pragma omp parallel for
+	for (int64_t i = 0; i < (int64_t)numFaces; ++i) {
+		const size_t f((size_t)i);
+	#else
+	for (size_t f = 0; f < numFaces; ++f) {
+	#endif
+		const Mesh::Face& face = mesh.faces[f];
+		const Point3f c((mesh.vertices[face[0]] + mesh.vertices[face[1]] + mesh.vertices[face[2]]) * (1.f/3.f));
+		const uint32_t code(spread(quantize(c.x, ptMin.x)) | (spread(quantize(c.y, ptMin.y)) << 1) | (spread(quantize(c.z, ptMin.z)) << 2));
+		keys[f] = ((uint64_t)code << 32) | (uint64_t)f;
+	}
+	constexpr unsigned digitBits(15);
+	constexpr size_t numDigits(size_t(1) << digitBits);
+	std::vector<size_t> offsets(numDigits);
+	for (unsigned shift = 32; shift < 62; shift += digitBits) {
+		std::fill(offsets.begin(), offsets.end(), size_t(0));
+		for (const uint64_t k: keys)
+			++offsets[(k >> shift) & (numDigits - 1)];
+		size_t sum(0);
+		for (size_t& o: offsets) {
+			const size_t n(o);
+			o = sum;
+			sum += n;
+		}
+		for (const uint64_t k: keys)
+			tmp[offsets[(k >> shift) & (numDigits - 1)]++] = k;
+		keys.swap(tmp);
+	}
+	for (size_t i = 0; i < numFaces; ++i)
+		order[i] = (uint32_t)keys[i];
+}
+
 // extract array of triangles incident to each vertex (MeshRefineCUDA::ListVertexFacesPre)
 void MeshRefineCL::ListVertexFacesPre()
 {
 	scene.mesh.EmptyExtra();
 	scene.mesh.ListIncidentFaces();
+	bFacesOrdered = false; // the faces in id order until ListVertexFacesPost()
 	Upload(faces, scene.mesh.faces.GetData(), sizeof(Face)*scene.mesh.faces.size(), "the faces");
 }
 // the adjacency of the final mesh of the scale (MeshRefineCUDA::ListVertexFacesPost) and the terms
@@ -1179,6 +1252,15 @@ void MeshRefineCL::ListVertexFacesPost()
 	// copy (as long as the faces, the most a view may own)
 	const TermsLayout layout(numVertices);
 	const size_t numFaces(scene.mesh.faces.GetSize()), numViews(images.GetSize());
+	// the rasterizer's spatial face order (see bFacesOrdered)
+	std::vector<uint32_t> order;
+	SpatialFaceOrder(scene.mesh, order);
+	std::vector<Face> ordered(numFaces);
+	for (size_t i = 0; i < numFaces; ++i)
+		ordered[i] = scene.mesh.faces[order[i]];
+	if (!upload(faceHist[0], ordered, "the ordered faces") || !upload(faceHist[1], order, "the face order"))
+		return;
+	bFacesOrdered = true;
 	if (!Ensure(terms, sizeof(float)*layout.size, "the terms") ||
 		!Ensure(faceAcc, sizeof(float)*3*numFaces, "the face accumulators") ||
 		!Ensure(facePixels, sizeof(float)*numFaces, "the face accumulators") ||
@@ -1331,7 +1413,11 @@ void MeshRefineCL::ProjectMesh(uint32_t idxImage, cl_mem faceMap, bool bOwnerBit
 	const cl_uint numVertices((cl_uint)scene.mesh.vertices.GetSize());
 	ASSERT(vertexOutcodes.size >= sizeof(uint8_t)*numVertices);
 	Launch(kVertexOutcodes, numVertices, vertices.mem, vertexOutcodes.mem, cam, numVertices);
-	Launch(kListFaceCandidates, numFaces, faces.mem, vertexOutcodes.mem, faceList.mem, faceListCount.mem, listCapacity, numFaces);
+	// the faces in spatial order and their ids, or (the meshes of the preparation) the faces themselves in id order
+	ASSERT(!bFacesOrdered || (faceHist[0].size >= sizeof(Face)*numFaces && faceHist[1].size >= sizeof(uint32_t)*numFaces));
+	const cl_uint ordered(bFacesOrdered ? 1u : 0u);
+	Launch(kListFaceCandidates, numFaces, bFacesOrdered ? faceHist[0].mem : faces.mem, bFacesOrdered ? faceHist[1].mem : faces.mem, ordered,
+		vertexOutcodes.mem, faceList.mem, faceListCount.mem, listCapacity, numFaces);
 	// each pass, then its Big kernel over the big faces pass 1 listed
 	const size_t bigItems(BigGroups*64); // 64 = RASTER_GROUP, the work-group of Launch
 	Launch(kProjectMeshDepth, listItems, vertices.mem, faces.mem, projDepth.mem, faceList.mem, faceListCount.mem, listCapacity,
@@ -1359,6 +1445,7 @@ void MeshRefineCL::ProjectMesh(uint32_t idxImage, cl_mem faceMap, bool bOwnerBit
 void MeshRefineCL::ListFaceAreas(Mesh::AreaArr& maxAreas)
 {
 	ASSERT(maxAreas.IsEmpty());
+	bFacesOrdered = false; // the histograms below overwrite the spatial face order, the rasterizations go in id order
 	const FIndex numFaces(scene.mesh.faces.GetSize());
 	maxAreas.Resize(numFaces);
 	maxAreas.Memset(0);
