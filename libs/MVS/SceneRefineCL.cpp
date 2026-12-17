@@ -178,16 +178,29 @@ public:
 	bool Failed() const { return bFailed; }
 
 	bool InitKernels();
-	// the device memory the refinement needs at least (two slots of each pool, the keep-masks of the views that may
-	// have one (MayHaveKeepMask) at the finest size, the per-pixel
-	// scratch and the window statistics of the finest scale, the input mesh during the preparation of the first
-	// scale), and the budget it may use (the free memory less a twentieth of the device and 64MB, as the depth-map
-	// workers). The evaluation's buffers (about 100 bytes per face of the prepared mesh: normals, accumulators,
-	// owner bits and lists; 120 per vertex: terms and adjacency) are not in it, as the prepared mesh is not known
-	// before the preparation (on ETH3D a twelfth to a quarter of the input, on a coarse input many times more):
-	// they are checked when they are allocated, after each scale's preparation, and the refinement fails then
-	// (Failed()); what the budget leaves goes to the pools (GrowPools)
-	size_t DeviceMemoryEstimate() const;
+	// the device memory the refinement needs (two slots of each pool, the keep-masks of the views that may have one
+	// (MayHaveKeepMask) at the finest size, the per-pixel scratch and the window statistics of the finest scale, and
+	// the meshes as FirstMeshBytes() counts them with the prepared mesh of EstimatePreparedMesh(); the arguments are
+	// those of the first scale's PrepareRefineMesh, its image scale and the image areas of the scales relative to it),
+	// and the budget it may use (the free memory less a twentieth of the device and 64MB, as the depth-map workers).
+	// The meshes are an estimate: the allocations are checked again against the budget, after each scale's
+	// preparation (GrowPools) and when they are made, and the refinement fails then (Failed()); what the budget
+	// leaves goes to the pools (UploadImages, GrowPools)
+	size_t DeviceMemoryEstimate(uint32_t maxFaceArea, float fDecimate, float scale, const std::vector<float>& areas);
+	// the faces and vertices of the first scale's prepared mesh (preparedFaces, preparedVertices), estimated from the
+	// input mesh's projected area before the preparation: PrepareRefineMesh grades the faces to about maxArea/2 px2
+	// in their tightest pair (--adaptive-face-size, the default), so their count follows that area, not the input's
+	// face count. The area is SampleSeenFaceArea's (the min over the two images of a pair, the max over the pairs, a
+	// face counted in an image when it projects in front of the camera with its centroid inside), summed over a
+	// stride sample of all faces at the first scale's image size, without the rasterized seen test the preparation
+	// adds; ETH3D (--max-face-area 16, --resolution-level 1) gave 1.20 (pipes, facade) and 1.22 (courtyard) prepared
+	// faces per maxArea/2 px2 of it, whose inputs have 1.3, 2.0 and 2.9 faces per px2 (task 33g7). The vertices
+	// follow the input's ratio to the faces. Bounded by what the decimation and one subdivision can give
+	void EstimatePreparedMesh(uint32_t maxArea, float fDecimate, float scale);
+	// the bytes of the mesh buffers from the first preparation on: the preparation's at the input's size (vertices,
+	// outcodes, faces, face histograms and areas) and what the first scale's prepared mesh (preparedFaces/Vertices)
+	// and the next scales' (each grown by its ratio, as GrowPools reserves them) add beside them
+	size_t FirstMeshBytes(const std::vector<float>& ratios) const;
 	size_t DeviceMemoryBudget() const { return budget; }
 	size_t DeviceMemoryAllocated() const { return allocated; }
 
@@ -330,6 +343,8 @@ public:
 	// device memory: the budget, what was allocated so far (never decreased, see the class note), a failed allocation
 	size_t budget = 0, allocated = 0;
 	bool bFailed = false;
+	// the first scale's prepared mesh as EstimatePreparedMesh() expects it
+	size_t preparedFaces = 0, preparedVertices = 0;
 
 	Buffer vertices, faces, faceNormals;
 	// the scratch of the largest view: the rasterizer's depth bits, the warp mask, the direction bits, the
@@ -650,8 +665,9 @@ uint32_t MeshRefineCL::NumValidViews() const
 	return numValid;
 }
 
-size_t MeshRefineCL::DeviceMemoryEstimate() const
+size_t MeshRefineCL::DeviceMemoryEstimate(uint32_t maxFaceArea, float fDecimate, float scale, const std::vector<float>& areas)
 {
+	EstimatePreparedMesh(maxFaceArea, fDecimate, scale);
 	double bytes(0), maxArea(0);
 	for (const Image& imageData: images) {
 		if (!imageData.IsValid())
@@ -672,10 +688,94 @@ size_t MeshRefineCL::DeviceMemoryEstimate() const
 	bytes += maxArea * 25;
 	bytes += (BigListCapacity + 1) * sizeof(uint32_t);
 	bytes += (maxArea / (16*16) + 1) * 2*sizeof(float) * NumDirections();
-	// the input mesh during the preparation of the first scale: vertices and their outcodes, faces, the face histograms and areas
-	bytes += (double)scene.mesh.vertices.size() * (sizeof(Vertex) + sizeof(uint8_t)) +
-		(double)scene.mesh.faces.size() * (sizeof(Face) + 2*sizeof(uint32_t) + sizeof(uint16_t));
+	// the meshes: the input during the preparation of the first scale, then the prepared ones
+	bytes += (double)FirstMeshBytes(areas);
 	return (size_t)bytes;
+}
+
+void MeshRefineCL::EstimatePreparedMesh(uint32_t maxArea, float fDecimate, float scale)
+{
+	TD_TIMER_STARTD();
+	const Mesh& mesh = scene.mesh;
+	const size_t numFaces(mesh.faces.size()), numVertices(mesh.vertices.size());
+	// the measured prepared faces per target area (EstimatePreparedMesh), with a margin of 5%: an estimate below the
+	// prepared mesh lets the first face-map slots take room GrowPools keeps for the meshes after the preparation
+	constexpr double FacesPerTargetArea(1.28);
+	// the projected area of the input mesh at the first scale (px2)
+	double area(0);
+	if (numFaces > 0) {
+		Unsigned8Arr usedImages;
+		ListPairImages(pairs, images.size(), usedImages);
+		std::vector<double> scale2(images.size(), 0.); // image size at the first scale to the camera's, squared
+		FOREACH(idxImage, images) {
+			const Image& imageData = images[idxImage];
+			if (!imageData.IsValid() || !usedImages[idxImage])
+				continue;
+			unsigned level(nResolutionLevel);
+			const unsigned imageSize(imageData.RecomputeMaxResolution(level, nMinResolution));
+			scale2[idxImage] = SQUARE((double)imageSize / MAXF(imageData.width, imageData.height) * scale);
+		}
+		const size_t stride(MAXF(numFaces/100000, (size_t)1));
+		std::vector<float> viewAreas(images.size());
+		size_t numSamples(0);
+		for (size_t f=0; f<numFaces; f+=stride, ++numSamples) {
+			const Mesh::Face& face = mesh.faces[f];
+			FOREACH(idxImage, images) {
+				float& viewArea = viewAreas[idxImage];
+				viewArea = -1.f;
+				if (scale2[idxImage] == 0)
+					continue;
+				const Image& imageData = images[idxImage];
+				Point2f pt[3];
+				int k(0);
+				for (; k<3; ++k) {
+					const Point3 X(imageData.camera.TransformPointW2C(Cast<REAL>(mesh.vertices[face[k]])));
+					if (X.z <= 0)
+						break;
+					pt[k] = Cast<float>(imageData.camera.TransformPointC2I(X));
+				}
+				if (k < 3)
+					continue;
+				const Point2f c((pt[0]+pt[1]+pt[2])/3.f);
+				if (c.x < 0 || c.y < 0 || c.x >= (float)imageData.width || c.y >= (float)imageData.height)
+					continue;
+				viewArea = (float)(ABS((pt[1]-pt[0]).cross(pt[2]-pt[0]))*0.5f * scale2[idxImage]);
+			}
+			float pairArea(0);
+			for (const PairIdx& pair: pairs) {
+				const float a(viewAreas[pair.i]), b(viewAreas[pair.j]);
+				if (a >= 0 && b >= 0)
+					pairArea = MAXF(pairArea, MINF(a, b));
+			}
+			area += pairArea;
+		}
+		area *= (double)numFaces / numSamples;
+	}
+	// PrepareRefineMesh at the first scale: the decimation (auto: towards maxArea/2, or 64/2 without a maximum; else
+	// by fDecimate) and, with a maximum area, one subdivision (each face into at most four)
+	const double targetArea((maxArea > 0 ? maxArea : 64) * 0.5);
+	const double decimated(fDecimate <= 0.f ? (double)numFaces : (double)numFaces * MINF(fDecimate, 1.f));
+	double faces(FacesPerTargetArea * area / targetArea);
+	if (fDecimate > 0.f)
+		faces = MAXF(faces, decimated);
+	faces = MINF(faces, maxArea > 0 ? 4*decimated : decimated);
+	preparedFaces = (size_t)faces;
+	preparedVertices = numFaces > 0 ? (size_t)(faces * numVertices / numFaces) : 0;
+	DEBUG_EXTRA("OpenCL mesh refinement: the input mesh projects to %.0f px2 at the first scale, the prepared mesh estimated at %zu faces and %zu vertices (%s)",
+		area, preparedFaces, preparedVertices, TD_TIMER_GET_FMT().c_str());
+}
+
+size_t MeshRefineCL::FirstMeshBytes(const std::vector<float>& ratios) const
+{
+	const size_t numFaces(scene.mesh.faces.size()), numVertices(scene.mesh.vertices.size());
+	std::vector<std::pair<size_t,size_t>> buffers(MeshBuffers(preparedFaces, preparedVertices, 6*preparedVertices, 3*preparedFaces));
+	const std::vector<std::pair<size_t,size_t>> input(MeshBuffers(numFaces, numVertices, 6*numVertices, 3*numFaces));
+	size_t bytes(0);
+	for (const size_t b: {0, 1, 2, 4, 5, 6}) { // vertices, outcodes, faces, the histograms and the areas (MeshBuffers)
+		buffers[b].first = input[b].second;
+		bytes += input[b].second;
+	}
+	return bytes + MeshGrowth(buffers, ratios);
 }
 
 // the host half of a scale's images (MeshRefineCUDA::PrepareImages), into hosts
@@ -863,26 +963,24 @@ bool MeshRefineCL::UploadImages()
 	if (!Ensure(statsBlockSums, sizeof(float)*2*maxBlocks*NumDirections(), "the window statistics"))
 		return false;
 	// the slots: at the first scale, before the first preparation (which needs only face maps), two image slots and
-	// as many face-map slots as PoolSlots gives with a guessed prepared mesh, a quarter of the input (on ETH3D the
-	// first scale's mesh is a ninth to a thirteenth of the input, the last one's a fourth to a sixth), and the
-	// buffers the preparation needs at the input's size; GrowPools adds slots once each scale's mesh is known,
-	// keeping what the next scales' meshes may add
+	// as many face-map slots as PoolSlots gives beside the meshes (FirstMeshBytes: the preparation's buffers at the
+	// input's size, the estimated prepared mesh and what the next scales' meshes may add, as GrowPools will keep
+	// after the preparation); GrowPools adds slots once each scale's mesh is known. If the meshes do not fit beside
+	// two slots of each pool, fail now rather than after the preparation
 	if (faceMaps.empty()) {
-		const size_t numFaces(scene.mesh.faces.size()), numVertices(scene.mesh.vertices.size());
-		std::vector<std::pair<size_t,size_t>> buffers(MeshBuffers(numFaces/4, numVertices/4, 6*numVertices/4, 3*numFaces/4));
-		const std::vector<std::pair<size_t,size_t>> input(MeshBuffers(numFaces, numVertices, 6*numVertices, 3*numFaces));
-		size_t reserve(0);
-		for (const size_t b: {0, 1, 2, 4, 5, 6}) { // vertices, outcodes, faces, the histograms and the areas (MeshBuffers)
-			buffers[b].first = input[b].second;
-			reserve += input[b].second;
+		const size_t reserve(FirstMeshBytes(scaleAreas));
+		const uint32_t numFirst(MINF(2u, NumValidViews()));
+		if (allocated + reserve + numFirst*(FaceMapSlotBytes() + ImageSlotBytes()) > budget) {
+			VERBOSE("error: the OpenCL mesh refinement does not fit the device memory: the meshes need an estimated %.2f GB beside two slots of each pool, %.2f of %.2f GB are allocated",
+				(double)reserve/(1024*1024*1024), (double)allocated/(1024*1024*1024), (double)budget/(1024*1024*1024));
+			bFailed = true;
+			return false;
 		}
-		reserve += MeshGrowth(buffers, std::vector<float>{1.f});
 		uint32_t numFaceMaps, numImages, testFaceMaps, testImages;
 		PoolSlots(reserve + 2*ImageSlotBytes(), numFaceMaps, numImages);
 		TestSlots(testFaceMaps, testImages);
 		if (testFaceMaps > 0)
 			numFaceMaps = MINF(numFaceMaps, testFaceMaps);
-		const uint32_t numFirst(MINF(2u, NumValidViews()));
 		faceMaps.resize(MAXF(numFaceMaps, numFirst));
 		for (Buffer& faceMap: faceMaps)
 			if (!Ensure(faceMap, FaceMapSlotBytes(), "a face map"))
@@ -1614,9 +1712,19 @@ bool Scene::RefineMeshCL(unsigned nResolutionLevel, unsigned nMinResolution, uns
 	if (!refine.IsValid())
 		return false;
 
-	// what the refinement needs at least on the device, checked before any work
+	const auto ScaleOf = [&](unsigned s) { return POWI(fScaleStep, nScales-s-1); };
+	const auto SigmaOf = [&](unsigned s) { return 0.09f*POWI(2.f, nScales-s)+0.15f; };
+	// the image area of a scale and of the next ones relative to it
+	const auto AreasOf = [&](unsigned nScale) {
+		std::vector<float> areas;
+		for (unsigned s=nScale; s<nScales; ++s)
+			areas.push_back(s == nScale ? 1.f : SQUARE(ScaleOf(s)/ScaleOf(nScale)));
+		return areas;
+	};
+
+	// what the refinement needs on the device, checked before any work
 	{
-		const size_t estimate(refine.DeviceMemoryEstimate());
+		const size_t estimate(refine.DeviceMemoryEstimate(nMaxFaceArea, fDecimateMesh, ScaleOf(0), AreasOf(0)));
 		VERBOSE("OpenCL mesh refinement: %.2f GB of device memory estimated, %.2f GB available",
 			(double)estimate/(1024*1024*1024), (double)refine.DeviceMemoryBudget()/(1024*1024*1024));
 		if (estimate > refine.DeviceMemoryBudget()) {
@@ -1625,14 +1733,9 @@ bool Scene::RefineMeshCL(unsigned nResolutionLevel, unsigned nMinResolution, uns
 		}
 	}
 
-	const auto ScaleOf = [&](unsigned s) { return POWI(fScaleStep, nScales-s-1); };
-	const auto SigmaOf = [&](unsigned s) { return 0.09f*POWI(2.f, nScales-s)+0.15f; };
 	for (unsigned nScale=0; nScale<nScales; ++nScale) {
 		DEBUG_ULTIMATE("Refine mesh at: %.2f image scale", ScaleOf(nScale));
-		std::vector<float> areas; // this scale's image area and the next ones' relative to it
-		for (unsigned s=nScale; s<nScales; ++s)
-			areas.push_back(s == nScale ? 1.f : SQUARE(ScaleOf(s)/ScaleOf(nScale)));
-		if (!refine.InitImages(ScaleOf(nScale), SigmaOf(nScale), areas))
+		if (!refine.InitImages(ScaleOf(nScale), SigmaOf(nScale), AreasOf(nScale)))
 			return false;
 		if (nScale+1 < nScales)
 			refine.PrefetchImages(ScaleOf(nScale+1), SigmaOf(nScale+1));
