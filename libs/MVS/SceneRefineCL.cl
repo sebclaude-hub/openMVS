@@ -399,10 +399,14 @@ __kernel void VertexOutcodes(
 }
 
 // the faces whose outcodes leave ProjectFace and FaceBBox open into the list (a slot each in local memory, then
-// one global atomic per group for their place)
+// one global atomic per group for their place), in list order: if ordered, orderedFaces holds the faces in a
+// spatial order and faceOrder their ids (MeshRefineCL's SpatialFaceOrder), so that a wave of the passes reads the
+// vertices of neighboring faces; else orderedFaces holds the faces in id order (faceOrder unread)
 __kernel __attribute__((reqd_work_group_size(RASTER_GROUP, 1, 1)))
 void ListFaceCandidates(
-	__global const uint* restrict faces,
+	__global const uint* restrict orderedFaces,
+	__global const uint* restrict faceOrder,
+	const uint ordered,
 	__global const uchar* restrict outcodes,
 	__global uint* restrict faceList,
 	__global uint* restrict listCount,
@@ -410,17 +414,18 @@ void ListFaceCandidates(
 	const uint numFaces)
 {
 	__local uint groupCount, groupBase;
-	const uint f = get_global_id(0), lid = get_local_id(0);
+	const uint i = get_global_id(0), lid = get_local_id(0);
+	const uint f = i < numFaces && ordered ? faceOrder[i] : i;
 	if (lid == 0)
 		groupCount = 0;
 	barrier(CLK_LOCAL_MEM_FENCE);
 	bool bCand = false;
 	#if GEGENPROBE_FACELIST
-	if (f < numFaces && f % 997 != 0) { // counter-check of the list: some candidate faces are missing from the passes
+	if (i < numFaces && f % 997 != 0) { // counter-check of the list: some candidate faces are missing from the passes
 	#else
-	if (f < numFaces) {
+	if (i < numFaces) {
 	#endif
-		const uint3 face = vload3(f, faces);
+		const uint3 face = vload3(i, orderedFaces);
 		const uint c0 = outcodes[face.x], c1 = outcodes[face.y], c2 = outcodes[face.z];
 		bCand = ((c0 | c1 | c2) & OC_BEHIND) == 0u && (c0 & c1 & c2) == 0u;
 	}
