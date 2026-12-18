@@ -1124,7 +1124,8 @@ bool CL::PatchMatch::AdjustConfidence(DepthData& depthData, const ConfAdjustRequ
 		(!normalMap.empty() && normalMap.size() != depthMap.size()) ||
 		!impl->FitsConfidence(depthMap.size(), request))
 		return false;
-	// an instance busy with an estimation (more threads than instances) is not waited for
+	// an instance busy with an estimation is not waited for (the pool hands out free instances only,
+	// DepthMapsData::AcquireCLWorker; a guard for other callers)
 	const std::unique_lock<std::mutex> busy(impl->busy, std::try_to_lock);
 	if (!busy.owns_lock() || !impl->GetConfidenceKernels())
 		return false;

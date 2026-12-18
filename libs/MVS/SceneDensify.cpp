@@ -192,10 +192,6 @@ DepthMapsData::DepthMapsData(Scene& _scene)
 	, pmMetalNextIdx((Thread::safe_t)-1)
 	, pmMetalEpoch(0)
 	#endif // _USE_METAL
-	#ifdef _USE_OPENCL
-	, pmCLNextIdx((Thread::safe_t)-1)
-	, pmCLEpoch(0)
-	#endif // _USE_OPENCL
 {
 } // constructor
 
@@ -326,32 +322,55 @@ bool DepthMapsData::AllocateCLPool(unsigned poolSize, const cv::Size& maxLayer, 
 		if (maxViews > 1)
 			pm->Reserve(maxLayer, (int)maxViews, maxRef, OPTDENSE::nEstimationGeometricIters > 0, bConfidence);
 	}
-	pmCLNextIdx = (Thread::safe_t)-1;
+	pmCLFree.resize(pmCLPool.size());
+	for (unsigned k = 0; k < (unsigned)pmCLFree.size(); ++k)
+		pmCLFree[k] = (unsigned)pmCLFree.size()-1-k; // slot 0 taken first
 	return true;
 }
 
 void DepthMapsData::ReinitCLPoolForGeom()
 {
+	ASSERT(pmCLFree.size() == pmCLPool.size());
 	for (auto& pm : pmCLPool) {
 		pm->Release();
 		pm->Init(true);
 	}
-	pmCLNextIdx = (Thread::safe_t)-1;
-	Thread::safeInc(pmCLEpoch);
 }
 
-MVS::CL::PatchMatch& DepthMapsData::GetCLWorker()
+unsigned DepthMapsData::AcquireCLWorker()
 {
 	ASSERT(!pmCLPool.empty());
-	// claim a pool slot as for CUDA (EstimateDepthMap)
-	static thread_local int s_slotCL = -1;
-	static thread_local Thread::safe_t s_epochCL = (Thread::safe_t)-1;
-	if (!ISINSIDE(s_slotCL, 0, (int)pmCLPool.size()) || s_epochCL != pmCLEpoch) {
-		s_slotCL = (int)(Thread::safeInc(pmCLNextIdx) % (Thread::safe_t)pmCLPool.size());
-		s_epochCL = pmCLEpoch;
-	}
-	return *pmCLPool[s_slotCL];
+	std::unique_lock<std::mutex> lock(pmCLFreeMutex);
+	pmCLFreeCond.wait(lock, [this]() { return !pmCLFree.empty(); });
+	const unsigned slot(pmCLFree.back());
+	pmCLFree.pop_back();
+	return slot;
 }
+
+void DepthMapsData::ReleaseCLWorker(unsigned slot)
+{
+	{
+		const std::lock_guard<std::mutex> lock(pmCLFreeMutex);
+		ASSERT(slot < pmCLPool.size() && pmCLFree.size() < pmCLPool.size());
+		pmCLFree.push_back(slot);
+	}
+	pmCLFreeCond.notify_one();
+}
+
+namespace {
+// a slot of the OpenCL pool, held for the lifetime of this object
+class CLWorkerLease {
+public:
+	explicit CLWorkerLease(DepthMapsData& _maps) : maps(_maps), slot(_maps.AcquireCLWorker()) {}
+	~CLWorkerLease() { maps.ReleaseCLWorker(slot); }
+	CLWorkerLease(const CLWorkerLease&) = delete;
+	CLWorkerLease& operator=(const CLWorkerLease&) = delete;
+	MVS::CL::PatchMatch* operator->() const { return maps.pmCLPool[slot].get(); }
+private:
+	DepthMapsData& maps;
+	const unsigned slot;
+};
+} // namespace
 #endif // _USE_OPENCL
 /*----------------------------------------------------------------*/
 
@@ -914,7 +933,12 @@ bool DepthMapsData::EstimateDepthMap(IIndex idxImage, int nGeometricIter)
 		ConfAdjustRequest confRequest;
 		ConfAdjustRequest* const pConfRequest(IsFusedConfidenceIteration(nGeometricIter) &&
 			!depthData.GetView().IsSpherical() && MakeConfAdjustRequest(depthData, confRequest) ? &confRequest : NULL);
-		const bool bEstimated(GetCLWorker().EstimateDepthMap(scene.platforms, depthData, pConfRequest));
+		bool bEstimated;
+		{
+			// the slot is given back before a CPU fallback below
+			const CLWorkerLease worker(*this);
+			bEstimated = worker->EstimateDepthMap(scene.platforms, depthData, pConfRequest);
+		}
 		if (pConfRequest)
 			depthData.bConfAdjusted = confRequest.done;
 		if (bEstimated)
@@ -1809,10 +1833,10 @@ bool DepthMapsData::AdjustConfidenceGPU(DepthData& depthDataRef)
 		return pmMetalPool.front()->AdjustConfidence(depthDataRef, request);
 	#endif
 	#ifdef _USE_OPENCL
-	// the instance of this thread, with the buffers reserved for it (pinhole cameras only: false for a
-	// spherical one, as for an instance busy with an estimation)
+	// a free instance of the pool, with the buffers reserved for it (pinhole cameras only: false for a
+	// spherical one); the caller does not hold an estimation slot (data.sem), so this may wait for one
 	if (!pmCLPool.empty())
-		return GetCLWorker().AdjustConfidence(depthDataRef, request);
+		return CLWorkerLease(*this)->AdjustConfidence(depthDataRef, request);
 	#endif
 	#endif // _USE_CUDA || _USE_METAL || _USE_OPENCL
 	return false;
@@ -3222,7 +3246,9 @@ static bool CLConfidencePlanned()
 //
 // a worker accounts for two initialized DepthData, not one: each of them queues
 // the next image before estimating its own, so the depth-data being prepared and
-// the one being estimated are alive at the same time. Per DepthData:
+// the one being estimated are alive at the same time (a thread holds one DepthData at
+// a time, so the extra host thread of the OpenCL pool, see ComputeDepthMaps, stays
+// within this account: poolSize+1 <= 2*poolSize). Per DepthData:
 // - the gray image of the reference and of each of its neighbors
 // - the neighbor depth-maps, loaded during the geometric-consistency passes
 // - the reference depth, normal, confidence and views maps
@@ -3577,7 +3603,13 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 			#ifdef _USE_CUDA
 			VERBOSE("Using CUDA compute backend for depth-map estimation (%u workers)", poolSize);
 			#elif defined(_USE_OPENCL)
-			VERBOSE("Using OpenCL compute backend for depth-map estimation (%u workers)", poolSize);
+			// one host thread more than GPU slots: while every slot computes, it loads the views of
+			// the next depth-map, and it starts that estimation as soon as a worker leaves its slot to
+			// save a depth-map and load the next views (otherwise the GPU idles whenever all the
+			// workers do host work at once); data.sem still admits poolSize estimations at a time
+			if (nMaxThreads > 1)
+				data.nDenseWorkers = poolSize+1;
+			VERBOSE("Using OpenCL compute backend for depth-map estimation (%u workers, %u host threads)", poolSize, data.nDenseWorkers);
 			#else
 			VERBOSE("Using Metal compute backend for depth-map estimation (%u workers)", poolSize);
 			#endif
@@ -3782,6 +3814,7 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 	#endif
 	#ifdef _USE_OPENCL
 	data.depthMaps.pmCLPool.clear();
+	data.depthMaps.pmCLFree.clear();
 	#endif
 	return true;
 } // ComputeDepthMaps

@@ -106,10 +106,12 @@ public:
 	// at most maxRef), and those of the confidence recalibration if bConfidence; returns false
 	// if no OpenCL GPU device can build the kernels (caller falls back to CPU).
 	bool AllocateCLPool(unsigned poolSize, const cv::Size& maxLayer, IIndex maxViews, const cv::Size& maxRef, bool bConfidence);
-	// Re-init each instance for the geometric-consistency phase (bump epoch).
+	// Re-init each instance for the geometric-consistency phase.
 	void ReinitCLPoolForGeom();
-	// the instance of the pool claimed by the calling thread (a slot per thread and epoch)
-	MVS::CL::PatchMatch& GetCLWorker();
+	// take a free slot of the pool, waiting until one is free, and hand it back after the
+	// estimation or confidence sweep it was taken for
+	unsigned AcquireCLWorker();
+	void ReleaseCLWorker(unsigned slot);
 	#endif // _USE_OPENCL
 
 	bool RemoveSmallSegments(DepthData& depthData);
@@ -193,11 +195,15 @@ public:
 	#endif // _USE_METAL
 
 	#ifdef _USE_OPENCL
-	// One OpenCL PatchMatch instance per worker thread, claimed via thread-local
-	// slot; each owns its queue and buffers, so no global serialization is needed.
+	// One OpenCL PatchMatch instance per GPU slot; each owns its queue and buffers, so
+	// no global serialization is needed. A worker thread takes a free slot for each
+	// estimation (or confidence sweep) instead of owning one, so the pool can run one
+	// host thread more than it has slots: that thread loads the next views or saves a
+	// depth-map while all the slots compute (ComputeDepthMaps).
 	std::vector<std::unique_ptr<MVS::CL::PatchMatch>> pmCLPool;
-	mutable volatile Thread::safe_t pmCLNextIdx;
-	mutable volatile Thread::safe_t pmCLEpoch;
+	std::vector<unsigned> pmCLFree; // the slots not in use
+	std::mutex pmCLFreeMutex;
+	std::condition_variable pmCLFreeCond;
 	#endif // _USE_OPENCL
 };
 /*----------------------------------------------------------------*/

@@ -175,9 +175,9 @@ When `ADJUST_CONFIDENCE` is set (auto-resolved or forced), three paths exist, tr
    still false) — e.g. speckle/gap filters on, non-contiguous maps, or a GPU error. Re-uploads the
    reference and neighbour maps and runs `MVS::CUDA::RunConfidenceCUDA` or
    `MVS::METAL::PatchMatch::AdjustConfidence` (on the first instance of the pool) or
-   `MVS::CL::PatchMatch::AdjustConfidence` (on the instance of the calling thread, with its reserved
-   buffers; declined, hence the CPU sweep, for a spherical reference or neighbour, maps beyond the
-   reserved size, or an instance busy with an estimation).
+   `MVS::CL::PatchMatch::AdjustConfidence` (on a free instance of the pool, taken from its free list
+   and waited for if all are estimating, with its reserved buffers; declined, hence the CPU sweep, for
+   a spherical reference or neighbour or maps beyond the reserved size).
 3. **Standalone CPU sweep** (`DepthMapsData::AdjustConfidence(DepthData&, const IIndexArr&)`,
    `--postprocess-dmaps 8`, CPU estimation, `--geometric-iters 0`, or re-adjusting already-saved
    dmaps): its own phase (`EVT_FILTERDEPTHMAP` / `EVT_ADJUSTDEPTHMAP`), using up to 8 neighbours per
