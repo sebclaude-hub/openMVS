@@ -257,12 +257,10 @@ inline void EdgeSpan(const float2 a, const float2 b, const int iy, const float i
 	const float by = b.y - a.y; // the sign of d EdgeFunction(a,b,(ix,iy)) / d ix
 	if (*xa > *xb)
 		return;
-	if (!(by > 0.f) && !(by < 0.f)) {
-		// a horizontal edge: the test is the same along the row (also the fallback for a non-finite slope)
-		if (by == 0.f) {
-			if (!EdgeAccepts(a, b, *xa, iy, invArea))
-				*xb = *xa - 1;
-		}
+	if (by == 0.f) {
+		// a horizontal edge: the test is the same along the row (RowSpan passes finite coordinates only)
+		if (!EdgeAccepts(a, b, *xa, iy, invArea))
+			*xb = *xa - 1;
 		return;
 	}
 	// estimated crossing of the edge with the row, clamped into the interval
@@ -292,7 +290,7 @@ inline bool RowSpan(const ProjectedFace* pf, const int iy, const int ixMin, cons
 {
 	*xa = ixMin; *xb = ixMax;
 	// the argument needs finite edge tests that cannot overflow (coordinates below 2^24): else the whole row of
-	// the box, as before
+	// the box
 	const float extent = fmax(fmax(fmax(fabs(pf->p0.x), fabs(pf->p0.y)), fmax(fabs(pf->p1.x), fabs(pf->p1.y))), fmax(fabs(pf->p2.x), fabs(pf->p2.y)));
 	if (!(extent < 16777216.f) || !isfinite(pf->invArea))
 		return true;
@@ -320,7 +318,7 @@ inline bool RowSpan(const ProjectedFace* pf, const int iy, const int ixMin, cons
 // instead of over all faces, and each still applies ProjectFace and FaceBBox itself. The rejection is exact
 // (see VertexOutcode), so the passes see every face they would keep; every write of the passes is an atomic
 // min/or, so neither the list's order (it depends on the scheduling) nor the grid changes the face map or the
-// owner bits. Should the list overflow (*listCount > listCapacity) the passes loop over all faces as before
+// owner bits. Should the list overflow (*listCount > listCapacity) the passes loop over all faces
 // (same result).
 // A work-item's time grows with the pixels of its face, and a few faces of very many pixels (a coarse scale seen
 // from close by, or a degenerate mesh) would make one launch, and so one GPU job, last for seconds and trip the

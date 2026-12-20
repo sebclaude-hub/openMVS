@@ -59,7 +59,7 @@ using namespace MVS;
 #define PATCHMATCHCL_GROUP_X 8
 #define PATCHMATCHCL_GROUP_Y 8
 
-// the row bands of a pass (entwurf 9.5): each band is its own submission, so that no submission
+// the row bands of a pass: each band is its own submission, so that no submission
 // comes near the GPU watchdog (2 s on amdgpu); the band height follows the measured time of the
 // ProcessPixel bands towards the target. The cost of a row varies with the image content (on pipes
 // up to 2.5x between the top and the bottom rows), so from the second half-iteration of a pyramid
@@ -142,9 +142,10 @@ static_assert(sizeof(ClConfNeighbor) == 112, "layout of the ConfNeighbor of Conf
 // all queues, each queue has its own radeonsi context with its own scratch buffer, and on GPUs before GFX11
 // (Polaris) radeonsi patches the scratch address into the shader binary. A kernel with scratch (ProcessPixel) used
 // by several queues is then re-uploaded at every switch between them, and si_launch_grid reads the shader buffer
-// outside the lock of that re-upload: a rare SIGSEGV in si_launch_grid (Mesa 26.2, reproducer
-// probe/cl/scratch_race.cpp of the project, Aufgabe 32). With one program per worker each compute state is bound
-// by one queue only and uploaded once; the builds come from the shader cache (~50 ms each).
+// outside the lock of that re-upload: a rare SIGSEGV in si_launch_grid (Mesa 26.2; a small stand-alone program
+// reproduces it: threads with a queue of their own alternate kernels with and without scratch on one shared program).
+// With one program per worker each compute state is bound by one queue only and uploaded once; the builds come
+// from the shader cache (~50 ms each).
 struct SharedDevice {
 	std::shared_ptr<CL::Device> dev;
 	cl_program program = NULL; // without NUM_VIEWS: only ScoreSamples, the check that the kernels build
@@ -177,12 +178,13 @@ struct SharedDevice {
 			numViews, bGeom ? " with geometric consistency" : "", (double)TIMER_GET());
 		return prog;
 	}
-	// a worker's program of the confidence kernels; NULL if it does not build
+	// a worker's program of the confidence kernels
 	cl_program BuildConfidenceProgram() {
 		TIMER_START();
 		const cl_program prog = dev->BuildProgram(PATCHMATCHCL_BUILD_OPTIONS, kConfidenceCL, "confidence");
-		if (prog)
-			VERBOSE("OpenCL confidence program built in %.0f ms", (double)TIMER_GET());
+		if (prog == NULL)
+			exit(EXIT_FAILURE); // a defect of the kernels, as for the PatchMatch program (the device built that one)
+		VERBOSE("OpenCL confidence program built in %.0f ms", (double)TIMER_GET());
 		return prog;
 	}
 	typedef std::lock_guard<std::mutex> Lock;
@@ -232,7 +234,7 @@ struct CL::PatchMatch::Impl {
 
 	// the device buffers, reserved for the largest depth-map and kept until destruction: rusticl/radeonsi
 	// return the memory of released buffers only lazily, so re-creating them per pass or growing them
-	// leaves the old ones resident (entwurf 9.6)
+	// leaves the old ones resident
 	cl_mem images = NULL, depths = NULL; // image2d_array_t: one layer per view, per neighbor depth-map
 	int imagesW = 0, imagesH = 0, imagesLayers = 0;
 	int depthsW = 0, depthsH = 0, depthsLayers = 0;
@@ -249,7 +251,6 @@ struct CL::PatchMatch::Impl {
 	// and the depth and the normals (x,y,z per pixel) followed by the confidences of one neighbor at a time (at
 	// most as large as the largest reference), written straight from its maps
 	cl_program confProgram = NULL;
-	bool confProgramFailed = false; // its build failed: not retried
 	cl_kernel confPrior = NULL, confSweep = NULL, confPosterior = NULL;
 	cl_mem confState = NULL, confKeep = NULL, confNbDepths = NULL, confNbNormalsConfs = NULL;
 	size_t confArea = 0; // the pixels these buffers hold
@@ -438,7 +439,7 @@ struct CL::PatchMatch::Impl {
 		return (double)(t1 - t0) * 1e-6;
 	}
 
-	// run a kernel over the rows of the reference in bands (entwurf 9.5); its last argument is the first
+	// run a kernel over the rows of the reference in bands; its last argument is the first
 	// row of the band; rowItems work-items per row; rowCost (ProcessPixel): the band time steers the band
 	// height; in: the cost in ms per block of PATCHMATCHCL_GROUP_Y rows of the previous pass (empty if
 	// none), out: that of this pass; at most two bands are queued, the older one is awaited before the
@@ -588,23 +589,15 @@ struct CL::PatchMatch::Impl {
 		}
 	}
 
-	// the confidence kernels of this worker, created at the first use; false if their program does not build
-	bool GetConfidenceKernels() {
+	// the confidence kernels of this worker, created at the first use
+	void CreateConfidenceKernels() {
 		if (confPrior)
-			return true;
-		if (confProgramFailed)
-			return false;
+			return;
 		confProgram = shared->BuildConfidenceProgram();
-		if (confProgram == NULL) {
-			confProgramFailed = true;
-			return false;
-		}
-		const cl_program program = confProgram;
 		cl_int err;
-		confPrior = clCreateKernel(program, "ConfidencePrior", &err); CL_CHECK(err);
-		confSweep = clCreateKernel(program, "ConfidenceSweep", &err); CL_CHECK(err);
-		confPosterior = clCreateKernel(program, "ConfidencePosterior", &err); CL_CHECK(err);
-		return true;
+		confPrior = clCreateKernel(confProgram, "ConfidencePrior", &err); CL_CHECK(err);
+		confSweep = clCreateKernel(confProgram, "ConfidenceSweep", &err); CL_CHECK(err);
+		confPosterior = clCreateKernel(confProgram, "ConfidencePosterior", &err); CL_CHECK(err);
 	}
 
 	// whether the reserved buffers hold the confidence recalibration of a reference of the given size and
@@ -815,8 +808,10 @@ bool CL::PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& d
 	// largest level)
 	int layerW = 0, layerH = 0;
 	for (const DepthData::ViewData& view: depthData.images) {
-		if (view.IsSpherical())
+		if (view.IsSpherical()) {
+			VERBOSE("OpenCL: spherical views are not supported; depth-map %u estimated on the CPU", depthData.GetView().GetID());
 			return false;
+		}
 		layerW = MAXF(layerW, view.image.cols);
 		layerH = MAXF(layerH, view.image.rows);
 	}
@@ -1004,8 +999,10 @@ bool CL::PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& d
 		if (scaleNumber == 0 && pConfRequest && params.bGeomConsistency) {
 			const ConfidenceMap& confMap = depthData.confMap;
 			ASSERT(!pConfRequest->spherical);
-			bFusedConf = !confMap.empty() && confMap.isContinuous() && confMap.size() == size &&
-				impl->FitsConfidence(size, *pConfRequest) && impl->GetConfidenceKernels();
+			ASSERT(!confMap.empty() && confMap.isContinuous() && confMap.size() == size);
+			bFusedConf = impl->FitsConfidence(size, *pConfRequest);
+			if (bFusedConf)
+				impl->CreateConfidenceKernels();
 		}
 		CL_CHECK(clEnqueueReadBuffer(impl->queue, impl->planes, CL_FALSE, 0, sizeof(cl_float4) * area, estimates, 0, NULL, NULL));
 		if (!depthData.confMap.empty() && !bFusedConf) {
@@ -1120,15 +1117,14 @@ bool CL::PatchMatch::AdjustConfidence(DepthData& depthData, const ConfAdjustRequ
 	const NormalMap& normalMap = depthData.normalMap;
 	ConfidenceMap& confMap = depthData.confMap;
 	ASSERT(request.spherical == depthData.GetView().IsSpherical());
-	if (depthMap.empty() || confMap.size() != depthMap.size() || !confMap.isContinuous() ||
-		(!normalMap.empty() && normalMap.size() != depthMap.size()) ||
-		!impl->FitsConfidence(depthMap.size(), request))
+	ASSERT(!depthMap.empty() && confMap.size() == depthMap.size() && confMap.isContinuous());
+	ASSERT(normalMap.empty() || normalMap.size() == depthMap.size());
+	if (!impl->FitsConfidence(depthMap.size(), request))
 		return false;
-	// an instance busy with an estimation is not waited for (the pool hands out free instances only,
-	// DepthMapsData::AcquireCLWorker; a guard for other callers)
+	// the pool hands out free instances only (DepthMapsData::AcquireCLWorker)
 	const std::unique_lock<std::mutex> busy(impl->busy, std::try_to_lock);
-	if (!busy.owns_lock() || !impl->GetConfidenceKernels())
-		return false;
+	ASSERT(busy.owns_lock());
+	impl->CreateConfidenceKernels();
 	const int width(depthMap.cols), height(depthMap.rows);
 	const size_t area = (size_t)width * (size_t)height;
 	cl_float4* const planes = impl->hostPlanes.data();

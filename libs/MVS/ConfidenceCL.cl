@@ -89,12 +89,14 @@ typedef struct {
 inline float Clamp01(float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : v); }
 
 // relative depth agreement (DepthGeometry.h IsDepthSimilar)
-inline bool IsDepthSimilar(float d0, float d1, float threshold) {
+inline bool IsDepthSimilar(float d0, float d1, float threshold)
+{
 	return fabs(d0 - d1) / d0 < threshold;
 }
 
 // ConfRefine::Posterior
-inline float Posterior(float confPhoto, float pGeo, float Kf, float Pconf, float V, const ConfParams* p) {
+inline float Posterior(float confPhoto, float pGeo, float Kf, float Pconf, float V, const ConfParams* p)
+{
 	const float gate = 1.f - exp(-(Kf + p->kPrior * pGeo) / p->tau);
 	const float posterior = (p->s * pGeo + Pconf) / (p->s + Pconf + p->lambdaViol * V);
 	const float photoFactor = p->w0 + (1.f - p->w0) * confPhoto;
@@ -106,12 +108,14 @@ inline float Posterior(float confPhoto, float pGeo, float Kf, float Pconf, float
 	return conf;
 }
 // ConfRefine::SoftDepthW (GATE 1)
-inline float SoftDepthW(float qz, float dN, float thDepth) {
+inline float SoftDepthW(float qz, float dN, float thDepth)
+{
 	const float t = (qz - dN) / (0.5f * thDepth * qz);
 	return exp(-t * t);
 }
 // ConfRefine::AngleW (GATE 2)
-inline float AngleW(float x, float y, float z, float cx, float cy, float cz) {
+inline float AngleW(float x, float y, float z, float cx, float cy, float cz)
+{
 	const float ax = y*cz - z*cy, ay = z*cx - x*cz, az = x*cy - y*cx;
 	const float dx = x - cx, dy = y - cy, dz = z - cz;
 	const float den2 = (x*x + y*y + z*z) * (dx*dx + dy*dy + dz*dz);
@@ -119,7 +123,8 @@ inline float AngleW(float x, float y, float z, float cx, float cy, float cz) {
 	return w < 1.f ? w : 1.f;
 }
 // ConfRefine::SoftConfW (GATE 4)
-inline float SoftConfW(float cN, float minConfidence, float epsConf) {
+inline float SoftConfW(float cN, float minConfidence, float epsConf)
+{
 	float t = (cN - (minConfidence - epsConf)) * (0.5f / epsConf);
 	t = Clamp01(t);
 	return t * t * (3.f - 2.f * t);
@@ -129,12 +134,14 @@ inline float SoftConfW(float cN, float minConfidence, float epsConf) {
 inline int Round2Int(float x) { return (int)floor(x + 0.5f); }
 
 // the depth of a reference pixel; none where the ignore mask discards it
-inline float RefDepth(__global const float4* planes, __global const uint* keep, const ConfParams* p, int idx) {
+inline float RefDepth(__global const float4* planes, __global const uint* keep, const ConfParams* p, int idx)
+{
 	return p->hasKeep && ((keep[idx >> 5] >> (idx & 31)) & 1u) == 0 ? 0.f : planes[idx].w;
 }
 
 // the depth plane around a pixel (DepthGeometry.h FitDepthGradient, DepthPlaneFit)
-bool FitDepthGradient(__global const float4* planes, __global const uint* keep, const ConfParams* p, int c, int r, float* depth, float2* gradient) {
+bool FitDepthGradient(__global const float4* planes, __global const uint* keep, const ConfParams* p, int c, int r, float* depth, float2* gradient)
+{
 	const int width = p->width, height = p->height;
 	const float d0 = RefDepth(planes, keep, p, r*width + c);
 	*depth = d0;
@@ -214,7 +221,8 @@ void ConfidencePrior(__global const float4* planes, __global const uint* keep, c
 }
 
 // SceneDensify.cpp SampleDepthBilinear (edge-aware; false: the caller takes the nearest sample)
-bool SampleDepthBilinear(__global const float* depths, const ConfNeighbor* nb, float px, float py, float thDepth, float* d) {
+bool SampleDepthBilinear(__global const float* depths, const ConfNeighbor* nb, float px, float py, float thDepth, float* d)
+{
 	const int x0 = (int)floor(px), y0 = (int)floor(py);
 	if (y0 < 0 || y0 + 1 >= nb->height)
 		return false;

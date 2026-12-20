@@ -97,7 +97,7 @@ static ClCamera MakeCLCamera(const Camera& camera, const Image8U::Size& size)
 // return the memory of released objects only lazily (see PatchMatchCL.cpp): the winsys keeps a released buffer
 // for an allocation of at most its size (down to two thirds of it), so a buffer that grows leaves its old self
 // resident. Hence the slots and the per-pixel scratch are sized for the finest scale from the start.
-// The views' face maps and images live in two pools of slots (ENTWURF 10.13a): each pass over the views (the face
+// The views' face maps and images live in two pools of slots: each pass over the views (the face
 // areas of the preparation, the pair-directions of an evaluation) lists beforehand the order it needs the views in,
 // a view missing from a pool is rasterized (face map) or uploaded from the host (image) when needed, into the slot
 // whose view is needed again last (Belady). Rasterizing is deterministic, so a view rasterized twice gets the same
@@ -216,7 +216,7 @@ public:
 	bool UploadImages();
 	// more slots in the pools, from what the budget leaves after this scale's mesh and what the next scales' meshes
 	// may add (their area relative to this scale's, scaleAreas): the face maps two thirds of the slots, the images
-	// one third (a missing face map costs about four times a missing image, ENTWURF 10.13a), each at most one per
+	// one third (a missing face map costs about four times a missing image), each at most one per
 	// valid view, the pools together never past the budget less that reserve; reported in the log. false (reported,
 	// Failed()) if the reserve does not fit beside what is allocated already
 	bool GrowPools();
@@ -299,7 +299,7 @@ protected:
 	cl_kernel Kernel(const char* name);
 	// end the GPU job: rusticl submits everything enqueued since the last flush or blocking call as one job, which
 	// the GPU watchdog (amdgpu lockup_timeout, 2 s) kills if it runs longer; every view's rasterization, every
-	// pair-direction and every accumulation is a job of its own (ENTWURF 5, as the PatchMatch bands)
+	// pair-direction and every accumulation is a job of its own (as the PatchMatch bands)
 	void Flush() { CL_CHECK(clFlush(queue)); }
 	// test only: the face-map and image slots OPENMVS_OPENCL_TEST_REFINE_SLOTS asks for ("faces[,images]", 0 none;
 	// the images as many as the face maps if not given), at least 2 each
@@ -1174,7 +1174,7 @@ static void SpatialFaceOrder(const Mesh& mesh, std::vector<uint32_t>& order)
 		const Mesh::Face& face = mesh.faces[f];
 		const Point3f c((mesh.vertices[face[0]] + mesh.vertices[face[1]] + mesh.vertices[face[2]]) * (1.f/3.f));
 		const uint32_t code(spread(quantize(c.x, ptMin.x)) | (spread(quantize(c.y, ptMin.y)) << 1) | (spread(quantize(c.z, ptMin.z)) << 2));
-		keys[f] = ((uint64_t)code << 32) | (uint64_t)f;
+		keys[f] = PairIdx(code, (uint32_t)f).idx; // code in the high half, so the sort key is (code, id)
 	}
 	constexpr unsigned digitBits(15);
 	constexpr size_t numDigits(size_t(1) << digitBits);
