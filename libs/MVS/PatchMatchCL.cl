@@ -51,7 +51,7 @@
 // and take correctly rounded square roots, so a host reference draws the same numbers.
 //
 // Build options of the PatchMatch kernels (InitializeScore, ProcessPixel, FilterPlanes; one program per pair):
-//   -DNUM_VIEWS=n  the number of neighbor views (required)
+//   -DNUM_VIEWS=n  the number of neighbor views (required, else only ScoreSamples is built)
 //   -DGEOM=0|1     add the geometric consistency of the neighbor depth-maps to the costs
 //   -DHW_FILTER=1  (default) the neighbor images in ScorePlane with the hardware bilinear filter (sampler),
 //                  the coordinates clamped to the view; the filter weights have only 8 bits on AMD GCN, so
@@ -67,9 +67,6 @@
 //   -DGEGENPROBE_SMOOTH=1 ProcessPixel lowers the cost on the smoothed plane by 0.1 instead of 0.2
 //   -DGEGENPROBE_UPSCALE=1 UpscalePlanes reads the plane one column off
 
-#ifndef NUM_VIEWS
-#error "NUM_VIEWS (the number of neighbor views) must be defined"
-#endif
 #ifndef GEOM
 #define GEOM 0
 #endif
@@ -362,6 +359,42 @@ void RefRayFrame(__constant const View* ref, const int x, const int y, float* u,
 	*ify = F.col[1].y;
 }
 
+
+// K E R N E L S ///////////////////////////////////////////////////
+
+// a plane hypothesis at a reference pixel, scored by ScoreSamples
+typedef struct {
+	int x, y;
+	float plane[4]; // normal (reference camera frame), depth at the pixel
+	float lowDepth; // depth prior, <= 0 none
+	uint kind; // the sample's category, not used here
+} Hypothesis;
+
+// test kernel: scores each hypothesis against every neighbor view (views[1..nViews-1]), so that the
+// scoring above can be checked against a host reference; writes
+// out[(h*(nViews-1) + i-1)*2 + {0: photometric cost, 1: geometric weight}]
+__kernel void ScoreSamples(__constant const View* views, const int nViews, __read_only image2d_array_t images,
+	__read_only image2d_array_t depths, __global const Hypothesis* hyps, const int nHyps, __global float* out)
+{
+	const int h = get_global_id(0);
+	if (h >= nHyps)
+		return;
+	const Hypothesis hyp = hyps[h];
+	__constant const View* ref = views;
+	float u, v, ifx, ify;
+	RefRayFrame(ref, hyp.x, hyp.y, &u, &v, &ifx, &ify);
+	RefPatchCache cache;
+	ComputeRefPatchCache(images, ref->imageLayer, ref->width, ref->height, hyp.x, hyp.y, &cache);
+	const float4 plane = (float4)(hyp.plane[0], hyp.plane[1], hyp.plane[2], hyp.plane[3]);
+	__global float* o = out + (size_t)h * (nViews - 1) * 2;
+	for (int i = 1; i < nViews; ++i) {
+		o[(i - 1) * 2] = ScorePlane(&cache, ifx, ify, u, v, views + i, images, plane, hyp.lowDepth);
+		o[(i - 1) * 2 + 1] = GeometricConsistencyWeight(ref->fx, ref->fy, u, v, views + i, depths, plane.w);
+	}
+}
+
+
+#ifdef NUM_VIEWS
 
 // P A T C H M A T C H /////////////////////////////////////////////
 
@@ -854,3 +887,5 @@ __kernel void ProcessPixel(__constant const View* views, __constant const Params
 	costs[idx] = cost;
 	randStates[idx] = rs;
 }
+
+#endif // NUM_VIEWS
