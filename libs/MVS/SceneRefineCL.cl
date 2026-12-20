@@ -123,17 +123,12 @@ inline float3 TransformC2W(const Camera* cam, const float3 X)
 {
 	return RotateC2W(cam, X) + (float3)(cam->C[0], cam->C[1], cam->C[2]);
 }
-// Pinhole::Ray: the camera-space ray of pixel (x,y) at depth 1
-inline float3 PixelRay(const Camera* cam, const float x, const float y)
+// the camera model of a view (CameraModelsCL.cl)
+inline PinholeModel CameraPinhole(const Camera* cam)
 {
-	return (float3)(div_cr(x - cam->cx, cam->fx), div_cr(y - cam->cy, cam->fy), 1.f);
-}
-// Pinhole::Project of a camera-space point (true iff in front of the camera; the pixel is computed anyway)
-inline bool ProjectPoint(const Camera* cam, const float3 Xc, float2* x)
-{
-	const float invZ = div_cr(1.f, Xc.z);
-	*x = (float2)(cam->fx*(Xc.x*invZ) + cam->cx, cam->fy*(Xc.y*invZ) + cam->cy);
-	return Xc.z > 0.f;
+	PinholeModel m;
+	m.fx = cam->fx; m.fy = cam->fy; m.cx = cam->cx; m.cy = cam->cy;
+	return m;
 }
 
 
@@ -158,19 +153,13 @@ typedef struct {
 } ProjectedFace;
 
 // Pinhole::Project of the camera-space point R*(X-C) in float (CUDA's projectVertex; the CPU projects in
-// double and casts: the face maps agree up to the pixels on the faces' edges)
+// double and casts: the face maps agree up to the pixels on the faces' edges); false, with neither output
+// meaningful, for a point not in front of the camera
 inline bool ProjectVertex(const Camera* cam, const float3 X, float2* pti, float* z)
 {
-	const float dx = X.x - cam->C[0], dy = X.y - cam->C[1], dz = X.z - cam->C[2];
-	const float xc = (cam->R[0]*dx + cam->R[1]*dy) + cam->R[2]*dz;
-	const float yc = (cam->R[3]*dx + cam->R[4]*dy) + cam->R[5]*dz;
-	const float zc = (cam->R[6]*dx + cam->R[7]*dy) + cam->R[8]*dz;
-	if (!(zc > 0.f))
-		return false;
-	const float invZ = div_cr(1.f, zc);
-	*pti = (float2)(cam->fx*(xc*invZ) + cam->cx, cam->fy*(yc*invZ) + cam->cy);
-	*z = zc;
-	return true;
+	const float3 Xc = TransformW2C(cam, X);
+	*z = PinholeDepth(Xc);
+	return PinholeProject(CameraPinhole(cam), Xc, pti);
 }
 
 inline bool ProjectFace(__global const float* restrict vertices, const uint3 face, const Camera* cam, ProjectedFace* pf)
@@ -887,18 +876,18 @@ __kernel void FaceDepth(
 	depthMap[pixIdx] = idxFace == NO_ID ? 0.f : PixelDepth(vertices, faces, idxFace, &cam, x, y);
 }
 
-// PixelRays: one work-item per column and row of the reference view, once per accumulation group: PixelRay's
-// two divisions depend on one coordinate each, so the ray of pixel (x,y) is (rays[x], rays[width+y], 1), the very
-// numbers PixelRay computes, for the warps and the photometric terms of the view's pair-directions
+// PixelRays: one work-item per column and row of the reference view, once per accumulation group: the two
+// divisions of PinholeRay depend on one coordinate each, so the ray of pixel (x,y) is (rays[x], rays[width+y], 1),
+// the very numbers PinholeRay computes, for the warps and the photometric terms of the view's pair-directions
 __kernel void PixelRays(
 	__global float* restrict rays,
 	const Camera cam)
 {
 	const int i = get_global_id(0);
 	if (i < cam.width)
-		rays[i] = div_cr((float)i - cam.cx, cam.fx);
+		rays[i] = PinholeRay(CameraPinhole(&cam), (float2)((float)i, 0.f)).x;
 	else if (i < cam.width + cam.height)
-		rays[i] = div_cr((float)(i - cam.width) - cam.cy, cam.fy);
+		rays[i] = PinholeRay(CameraPinhole(&cam), (float2)(0.f, (float)(i - cam.width))).y;
 }
 inline float3 TableRay(__global const float* restrict rays, const int width, const int x, const int y)
 {
@@ -963,9 +952,9 @@ __kernel void ImageMeshWarp(
 	if ((!hasKeepA || keepA[pixIdx]) && depthA > 0.f) {
 		const float3 Xw = TransformC2W(&camA, TableRay(raysA, camA.width, x, y) * depthA);
 		const float3 XcB = TransformW2C(&camB, Xw);
-		const float pz = XcB.z;
+		const float pz = PinholeDepth(XcB);
 		float2 projB;
-		if (ProjectPoint(&camB, XcB, &projB)) {
+		if (PinholeProject(CameraPinhole(&camB), XcB, &projB)) {
 			const float xB = projB.x, yB = projB.y;
 			// the B-side border rule shared with the CPU (MeshRefine::IsDepthSimilar): the rounded tap read
 			// below must lie inside the BORDER margin, tested in float before the int conversion
@@ -1060,18 +1049,19 @@ inline bool ComputePhotoPixel(const float3 camRay, const float depth, const floa
 		return false;
 	// back-project to 3D and forward-project to camera B (in front of B: the warp masked the pixel in)
 	const float3 XcB = TransformW2C(camB, TransformC2W(camA, camRay*depth));
-	const float pz = XcB.z;
+	const float pz = PinholeDepth(XcB);
 	float2 projB;
-	ProjectPoint(camB, XcB, &projB);
-	// Jacobian d(u,v)/d(X_world): KR = K*R, p = K*Xc_B the projection before the perspective divide
-	// (K's zeros add nothing, so the rows are fx*R0 + cx*R2, fy*R1 + cy*R2, R2)
+	PinholeProject(CameraPinhole(camB), XcB, &projB);
+	// Jacobian d(u,v)/d(X_world) of PinholeProject (CameraModels.h has no derivative to mirror): KR = K*R, p = K*Xc_B
+	// the projection before the perspective divide (K's zeros add nothing, so the rows are fx*R0 + cx*R2,
+	// fy*R1 + cy*R2, R2)
 	const float3 R0 = (float3)(camB->R[0], camB->R[1], camB->R[2]);
 	const float3 R1 = (float3)(camB->R[3], camB->R[4], camB->R[5]);
 	const float3 R2 = (float3)(camB->R[6], camB->R[7], camB->R[8]);
 	const float3 KR0 = camB->fx*R0 + camB->cx*R2;
 	const float3 KR1 = camB->fy*R1 + camB->cy*R2;
-	const float px = camB->fx*XcB.x + camB->cx*XcB.z;
-	const float py = camB->fy*XcB.y + camB->cy*XcB.z;
+	const float px = camB->fx*XcB.x + camB->cx*pz;
+	const float py = camB->fy*XcB.y + camB->cy*pz;
 	const float pz2 = pz*pz;
 	const float3 dudX = Div3(KR0*pz - R2*px, pz2);
 	const float3 dvdX = Div3(KR1*pz - R2*py, pz2);

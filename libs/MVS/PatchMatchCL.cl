@@ -280,6 +280,8 @@ float ScorePlane(const RefPatchCache* cache, const float ifx, const float ify, c
 	const float3 dx = (float3)(M[0], M[3], M[6]) * 2.f, dy = (float3)(M[1], M[4], M[7]) * 2.f;
 	const uint layer = view->imageLayer;
 	const int w = view->width, h = view->height;
+	// the homogeneous pixels are divided by their third coordinate, whatever the camera model (the pixel
+	// homography holds it)
 	const float3 Xc = X + (dx + dy) * 2.f;
 	const float trgCenter = BilinearImage(images, layer, w, h, Xc.x / Xc.z + 0.5f, Xc.y / Xc.z + 0.5f);
 	float sumTrg = 0.f, sumTrgTrg = 0.f, sumRefTrg = 0.f;
@@ -312,17 +314,19 @@ float GeometricConsistencyWeight(const float fx0, const float fy0, const float u
 {
 	if (view->depthLayer == NO_LAYER)
 		return 0.f;
-	float X1x, X1y, X1z, depth1;
+	float3 X1;
+	float depth1;
 	{
 		// first stage, up to the sampled depth: exact as the host reference (a rounding difference in
 		// x1 moves the bilinear depth at depth edges)
 		#pragma OPENCL FP_CONTRACT OFF
 		const float X0x = u * depth, X0y = v * depth, X0z = 1.f * depth;
-		X1x = (view->R[0] * X0x + (view->R[1] * X0y + view->R[2] * X0z)) + view->t[0];
-		X1y = (view->R[3] * X0x + (view->R[4] * X0y + view->R[5] * X0z)) + view->t[1];
-		X1z = (view->R[6] * X0x + (view->R[7] * X0y + view->R[8] * X0z)) + view->t[2];
+		X1 = (float3)(
+			(view->R[0] * X0x + (view->R[1] * X0y + view->R[2] * X0z)) + view->t[0],
+			(view->R[3] * X0x + (view->R[4] * X0y + view->R[5] * X0z)) + view->t[1],
+			(view->R[6] * X0x + (view->R[7] * X0y + view->R[8] * X0z)) + view->t[2]);
 		float2 x1;
-		if (!PinholeProject(ViewPinhole(view), (float3)(X1x, X1y, X1z), &x1))
+		if (!PinholeProject(ViewPinhole(view), X1, &x1))
 			return maxDist;
 		#if GEGENPROBE_GEO
 		const float texelOffset = 0.f;
@@ -333,7 +337,7 @@ float GeometricConsistencyWeight(const float fx0, const float fy0, const float u
 	}
 	if (depth1 == 0.f)
 		return maxDist;
-	const float e = (depth1 - X1z) / depth1;
+	const float e = (depth1 - PinholeDepth(X1)) / depth1;
 	const float zb = depth - e * view->C[2];
 	if (!(zb > 0.f))
 		return maxDist;

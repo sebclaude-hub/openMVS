@@ -63,6 +63,16 @@ inline float sqrt_cr(const float x)
 	return fma(r, 0.5f / s, s);
 }
 
+// the camera model of a program's views (-DMODEL, a part of the program key next to NUM_VIEWS and GEOM in
+// PatchMatchCL.cpp; the programs built without it take the default): only the pinhole model so far
+#define MODEL_PINHOLE 0
+#ifndef MODEL
+#define MODEL MODEL_PINHOLE
+#endif
+#if MODEL != MODEL_PINHOLE
+#error "the OpenCL kernels implement the pinhole camera model only"
+#endif
+
 // a 3x3 matrix by its columns
 typedef struct {
 	float3 col[3];
@@ -80,14 +90,22 @@ inline float3 PinholeRay(const PinholeModel m, const float2 x)
 	return (float3)(div_cr(x.x - m.cx, m.fx), div_cr(x.y - m.cy, m.fy), 1.f);
 }
 
+// Pinhole::Depth: the depth of a camera-frame point; also that of its homogeneous pixel K*X, as the last
+// row of K is (0,0,1)
+inline float PinholeDepth(const float3 X)
+{
+	return X.z;
+}
+
 // Pinhole::Project: Perspective, then NormalizedToPixel (Pinhole::ProjectFast is the same); true iff X is
-// in front of the camera, the pixel is computed anyway. Pinhole::Depth is X.z
+// in front of the camera, the pixel is computed anyway
 inline bool PinholeProject(const PinholeModel m, const float3 X, float2* x)
 {
 	#pragma OPENCL FP_CONTRACT OFF
-	const float invZ = div_cr(1.f, X.z);
+	const float z = PinholeDepth(X);
+	const float invZ = div_cr(1.f, z);
 	*x = (float2)(m.fx * (X.x * invZ) + m.cx, m.fy * (X.y * invZ) + m.cy);
-	return X.z > 0.f;
+	return z > 0.f;
 }
 
 // Pinhole::RayFrame: rows (1/fx,0,r.x), (0,1/fy,r.y), (0,0,1), r = Ray(x)

@@ -45,6 +45,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <tuple>
 
 using namespace MVS;
 
@@ -139,6 +140,10 @@ struct ClConfNeighbor {
 };
 static_assert(sizeof(ClConfNeighbor) == 112, "layout of the ConfNeighbor of ConfidenceCL.cl");
 
+// the camera models a PatchMatch program serves (its MODEL, see CameraModelsCL.cl): only pinhole views so far,
+// a depth-map with a spherical view is estimated on the CPU
+enum KernelModel { MODEL_PINHOLE };
+
 // the state the PatchMatch instances (the workers) alive at a time share: the device with its context
 // (CLDevice.h), the check that the kernels build, and the band statistics, while each worker owns its queue,
 // its programs and kernel objects and its buffers.
@@ -171,10 +176,10 @@ struct SharedDevice {
 			clReleaseProgram(program);
 	}
 
-	// a worker's program of the kernels for numViews neighbor views (see above why per worker)
-	cl_program BuildPatchMatchProgram(int numViews, bool bGeom) {
+	// a worker's program of the kernels for numViews neighbor views and a camera model (see above why per worker)
+	cl_program BuildPatchMatchProgram(int numViews, bool bGeom, KernelModel model) {
 		TIMER_START();
-		const std::string options = String::FormatString("%s -DNUM_VIEWS=%d -DGEOM=%d", PATCHMATCHCL_BUILD_OPTIONS, numViews, bGeom ? 1 : 0);
+		const std::string options = String::FormatString("%s -DNUM_VIEWS=%d -DGEOM=%d -DMODEL=%d", PATCHMATCHCL_BUILD_OPTIONS, numViews, bGeom ? 1 : 0, (int)model);
 		const cl_program prog = dev->BuildProgram(options, kPatchMatchCL, "PatchMatch");
 		if (prog == NULL)
 			exit(EXIT_FAILURE); // the program without NUM_VIEWS built, so this is a defect of the kernels
@@ -215,7 +220,8 @@ std::shared_ptr<SharedDevice> AcquireSharedDevice()
 } // namespace
 
 struct CL::PatchMatch::Impl {
-	// this worker's program and its kernels, for a number of neighbor views and the geometric consistency
+	// this worker's program and its kernels, for a number of neighbor views, the geometric consistency and a
+	// camera model
 	struct Program {
 		cl_program program = NULL;
 		cl_kernel initializeScore = NULL, processPixel = NULL, filterPlanes = NULL, upscalePlanes = NULL;
@@ -233,7 +239,7 @@ struct CL::PatchMatch::Impl {
 
 	std::shared_ptr<SharedDevice> shared;
 	cl_command_queue queue = NULL;
-	std::map<std::pair<int,int>, Program> programs; // by (NUM_VIEWS, GEOM)
+	std::map<std::tuple<int,int,int>, Program> programs; // by (NUM_VIEWS, GEOM, MODEL)
 	bool valid = false;
 
 	// the device buffers, reserved for the largest depth-map and kept until destruction: rusticl/radeonsi
@@ -301,14 +307,14 @@ struct CL::PatchMatch::Impl {
 			clReleaseCommandQueue(queue);
 	}
 
-	// this worker's kernels of the program for numViews neighbor views
-	Program& GetProgram(int numViews, bool bGeom) {
-		const auto key = std::make_pair(numViews, bGeom ? 1 : 0);
+	// this worker's kernels of the program for numViews neighbor views and a camera model
+	Program& GetProgram(int numViews, bool bGeom, KernelModel model) {
+		const auto key = std::make_tuple(numViews, bGeom ? 1 : 0, (int)model);
 		auto it = programs.find(key);
 		if (it != programs.end())
 			return it->second;
 		Program p;
-		p.program = shared->BuildPatchMatchProgram(numViews, bGeom);
+		p.program = shared->BuildPatchMatchProgram(numViews, bGeom, model);
 		const cl_program program = p.program;
 		p.numViews = numViews;
 		cl_int err;
@@ -877,7 +883,7 @@ bool CL::PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& d
 	params.nInitTopK = MINF(Params().nInitTopK, params.nNumViews); // from the default each time: the object is reused
 	params.fDepthMin = depthData.dMin;
 	params.fDepthMax = depthData.dMax;
-	Impl::Program& prog = impl->GetProgram(params.nNumViews, params.bGeomConsistency);
+	Impl::Program& prog = impl->GetProgram(params.nNumViews, params.bGeomConsistency, MODEL_PINHOLE); // no spherical view (above)
 	const int maxPixelViews(MINF(params.nNumViews, 4));
 	// the ignore mask of the reference, at the resolution of the estimate, applied at the end
 	BitMatrix mask;

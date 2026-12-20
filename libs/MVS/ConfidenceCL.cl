@@ -46,7 +46,9 @@
 // (hasKeep, its bit in keep clear) has no depth, as after the host's ApplyIgnoreMask (CUDA RefPackedAcc).
 //
 // Nothing here is contracted into fused multiply-adds, as on the CPU; exp and sqrt are single precision
-// (the CPU sweep evaluates exp in double), so the result differs from the CPU sweep by rounding only.
+// (the CPU sweep evaluates exp in double), so the result differs from the CPU sweep by rounding only. The
+// normal of the depth plane comes from the camera-model block (CameraModelsCL.cl, built in front of this
+// file), as the CPU's from DepthGeometry.h.
 //
 // Build options:
 //   -DGEGENPROBE_CONF=1  counter-check of the tests only: CONFIRM_SIN_ANGLE 0.5 instead of sin(20 deg)
@@ -85,6 +87,14 @@ typedef struct {
 	int hasConf;               // its confidences follow its normals in nbNormalsConfs (else cN = 1)
 	int hasNormal;             // nbNormalsConfs starts with its normals, x,y,z per pixel (else no normal gate)
 } ConfNeighbor;
+
+// the pinhole model of the reference (CameraModelsCL.cl)
+inline PinholeModel RefPinhole(const ConfParams* p)
+{
+	PinholeModel m;
+	m.fx = p->fx; m.fy = p->fy; m.cx = p->cx; m.cy = p->cy;
+	return m;
+}
 
 inline float Clamp01(float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : v); }
 
@@ -207,11 +217,8 @@ void ConfidencePrior(__global const float4* planes, __global const uint* keep, c
 			const float gate = 1.f - exp(-(float)nInl * invKmin);
 			float Pnorm = 1.f;
 			if (p.hasNormal) {
-				// the normal of the depth plane, pinhole closed form (DepthGeometry.h NormalFromDepthGradient)
-				const float3 nGrad = normalize((float3)(
-					p.fx*grad.x,
-					p.fy*grad.y,
-					(p.cx-(float)c)*grad.x + (p.cy-(float)r)*grad.y - w));
+				// the normal of the depth plane
+				const float3 nGrad = PinholeNormalFromDepthGradient(RefPinhole(&p), (int2)(c, r), w, grad);
 				Pnorm = fmax(0.f, dot(nGrad, planes[idx].xyz));
 			}
 			prior = Clamp01(Pplane * Pnorm * gate);
@@ -255,14 +262,17 @@ void ConfidenceSweep(__global const float4* planes, __global const uint* keep, c
 	const float depthRef = RefDepth(planes, keep, &p, idx);
 	if (depthRef <= 0.f)
 		return;
-	// u: the reference pixel as the fused transforms take it, (c*d, r*d, d)
+	// u: the reference pixel as the fused transforms take it, (c*d, r*d, d); q = A*u + b: the homogeneous pixel
+	// K*X of the reference point X in the neighbor camera, so its depth there is the pinhole depth of q
 	const float ud = (float)c * depthRef, vd = (float)r * depthRef, wd = depthRef;
-	const float qz = nb.A[6]*ud + nb.A[7]*vd + nb.A[8]*wd + nb.b[2];
+	const float3 q = (float3)(
+		nb.A[0]*ud + nb.A[1]*vd + nb.A[2]*wd + nb.b[0],
+		nb.A[3]*ud + nb.A[4]*vd + nb.A[5]*wd + nb.b[1],
+		nb.A[6]*ud + nb.A[7]*vd + nb.A[8]*wd + nb.b[2]);
+	const float qz = PinholeDepth(q);
 	if (qz <= 0.f)
 		return;
-	const float qx = nb.A[0]*ud + nb.A[1]*vd + nb.A[2]*wd + nb.b[0];
-	const float qy = nb.A[3]*ud + nb.A[4]*vd + nb.A[5]*wd + nb.b[1];
-	const float px = qx/qz, py = qy/qz;
+	const float px = q.x/qz, py = q.y/qz;
 	const int xN = Round2Int(px), yN = Round2Int(py);
 	if (xN < 0 || xN >= nb.width || yN < 0 || yN >= nb.height)
 		return;
@@ -279,7 +289,8 @@ void ConfidenceSweep(__global const float4* planes, __global const uint* keep, c
 		dN = dNn;
 	const float wD = SoftDepthW(qz, dN, p.thDepth);
 	if (wD > 0.05f) { // else every other weight is <= 1: the vote is already negligible
-		// the point in the reference camera frame, as the CPU sweep forms it (RefPoint)
+		// the point in the reference camera frame, as the CPU sweep forms it (its RefPoint, with 1/fx and 1/fy
+		// instead of the divisions of Pinhole::Ray)
 		const float X = ((float)c - p.cx)*p.invFx*depthRef, Y = ((float)r - p.cy)*p.invFy*depthRef;
 		const float wR = AngleW(X, Y, depthRef, nb.cn[0], nb.cn[1], nb.cn[2]);
 		float wN = 1.f;
