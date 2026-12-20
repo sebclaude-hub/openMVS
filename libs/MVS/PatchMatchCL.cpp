@@ -40,12 +40,16 @@
 #include "PatchMatchCL_cl.h" // kPatchMatchCL: the embedded PatchMatchCL.cl
 #include "ConfidenceCL_cl.h" // kConfidenceCL: the embedded ConfidenceCL.cl
 
+#include <atomic>
 #include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
 
 using namespace MVS;
+
+// the maps all the instances have run on the device (CL::GetCounters)
+static std::atomic<size_t> g_numDepthMaps(0), g_numConfidenceMaps(0);
 
 
 // D E F I N E S ///////////////////////////////////////////////////
@@ -716,6 +720,14 @@ struct CL::PatchMatch::Impl {
 };
 
 
+CL::Counters CL::GetCounters()
+{
+	Counters counters;
+	counters.numDepthMaps = g_numDepthMaps;
+	counters.numConfidenceMaps = g_numConfidenceMaps;
+	return counters;
+}
+
 bool CL::IsDeviceAvailable()
 {
 	return SelectDevice() != NULL;
@@ -1087,6 +1099,7 @@ bool CL::PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& d
 			VERBOSE("error: OpenCL confidence: %u non-finite values in depth-map %u", (unsigned)numNonFiniteConf, depthData.GetView().GetID());
 		pConfRequest->done = true;
 		++impl->numConfMaps;
+		++g_numConfidenceMaps;
 		DEBUG_EXTRA("Confidence-map %3u adjusted on the GPU using %u other images (fused): kernels %.1f ms, longest %.1f ms (%.1f ms)",
 			depthData.GetView().GetID(), (unsigned)pConfRequest->neighbors.size(), ms.first, ms.second,
 			SEACAVE::Timer::SysTime2TimeMs(SEACAVE::Timer::GetSysTime() - confStart));
@@ -1097,6 +1110,7 @@ bool CL::PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& d
 		depthData.ApplyIgnoreMask(mask);
 
 	++impl->numDepthMaps;
+	++g_numDepthMaps;
 	impl->longestBandMs = MAXF(impl->longestBandMs, impl->longestBandMsDepthMap);
 	DEBUG_EXTRA("Depth-map for image %3u %s: %dx%d, longest band %.0f ms (%s)", depthData.images.front().GetID(),
 		depthData.images.GetSize() > 2 ?
@@ -1146,6 +1160,7 @@ bool CL::PatchMatch::AdjustConfidence(DepthData& depthData, const ConfAdjustRequ
 	if (numNonFinite)
 		VERBOSE("error: OpenCL confidence: %u non-finite values in depth-map %u", (unsigned)numNonFinite, depthData.GetView().GetID());
 	++impl->numConfMaps;
+	++g_numConfidenceMaps;
 	DEBUG_EXTRA("Confidence-map %3u adjusted on the GPU using %u other images: kernels %.1f ms, longest %.1f ms (%s)",
 		depthData.GetView().GetID(), (unsigned)request.neighbors.size(), ms.first, ms.second, TD_TIMER_GET_FMT().c_str());
 	return true;

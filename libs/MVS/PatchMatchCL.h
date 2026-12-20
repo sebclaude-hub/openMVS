@@ -66,6 +66,14 @@ MVS_API bool DeviceMemory(size_t& freeMemory, size_t& totalMemory);
 // if bConfidence (Reserve)
 MVS_API size_t WorkerDeviceMemory(const cv::Size& layerSize, int numImages, const cv::Size& refSize, bool bGeomConsistency, bool bConfidence);
 
+// how many depth-maps and confidence-maps all the instances estimated and recalibrated on the device since
+// the process started (what the callers declined or could not run, and so went to the CPU, is not counted)
+struct Counters {
+	size_t numDepthMaps = 0;
+	size_t numConfidenceMaps = 0;
+};
+MVS_API Counters GetCounters();
+
 class MVS_API PatchMatch {
 public:
 	struct Params {

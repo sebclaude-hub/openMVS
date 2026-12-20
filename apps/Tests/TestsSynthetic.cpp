@@ -1157,11 +1157,33 @@ bool MVS::SyntheticDepthBaselineGPUTest(bool forceCPU)
 		config.numBrown = 2;
 		SynthViewArr views;
 		SynthGenerate(config, views);
-		return SynthDepthBaselineRun(views, true);
+		const CL::Counters before(CL::GetCounters());
+		if (!SynthDepthBaselineRun(views, true))
+			return false;
+		// the pinhole views are estimated on the device (what SyntheticSphericalCLFallbackTest counts on)
+		if (CL::GetCounters().numDepthMaps <= before.numDepthMaps) {
+			VERBOSE("ERROR: SyntheticDepthBaselineGPUTest: no depth-map was estimated on the OpenCL device!");
+			return false;
+		}
+		return true;
 	}
 	#endif
 	VERBOSE("SyntheticDepthBaselineGPUTest skipped: no OpenCL GPU");
 	return true;
+}
+
+// whether the accuracy of PatchMatch on three panoramas (SynthSphericalRun) is at the CPU baseline: the
+// measured accuracy less a margin. The panoramas look along their trajectory, so the epipoles of their
+// neighbors lie next to the seam and next to longitude 0, where the view gate acts: the seam band is held
+// to its antipodal band (CENTER), not to the equator. The pole bands miss the rows next to each pole.
+static bool SynthSphericalAtCPUBaseline(const DepthEvaluator& evaluator)
+{
+	const DepthEvaluator::Stats all(evaluator.GetStats(DepthEvaluator::ALL));
+	const DepthEvaluator::Stats seam(evaluator.GetStats(DepthEvaluator::SEAM)), center(evaluator.GetStats(DepthEvaluator::CENTER));
+	const DepthEvaluator::Stats north(evaluator.GetStats(DepthEvaluator::NORTH)), south(evaluator.GetStats(DepthEvaluator::SOUTH));
+	return all.completeness > 0.93 && all.absRelMedian < 0.0025 && all.within1 > 0.88 && all.within5 > 0.97 && all.normalMedianDeg < 5.5 &&
+		seam.completeness > 0.99*center.completeness && seam.within5 > center.within5 - 0.01 &&
+		north.completeness > 0.8 && north.within5 > 0.95 && south.completeness > 0.75 && south.within5 > 0.95;
 }
 
 bool MVS::SyntheticSphericalTest()
@@ -1170,16 +1192,7 @@ bool MVS::SyntheticSphericalTest()
 	DepthEvaluator evaluator;
 	if (!SynthSphericalRun(512, 3, SynthDenseOptions(), evaluator, NULL))
 		return false;
-	const DepthEvaluator::Stats all(evaluator.GetStats(DepthEvaluator::ALL)), equator(evaluator.GetStats(DepthEvaluator::EQUATOR));
-	const DepthEvaluator::Stats seam(evaluator.GetStats(DepthEvaluator::SEAM)), center(evaluator.GetStats(DepthEvaluator::CENTER));
-	const DepthEvaluator::Stats north(evaluator.GetStats(DepthEvaluator::NORTH)), south(evaluator.GetStats(DepthEvaluator::SOUTH));
-	// bounds: the measured accuracy less a margin. The panoramas look along their trajectory, so the
-	// epipoles of their neighbors lie next to the seam and next to longitude 0, where the view gate acts:
-	// the seam band is held to its antipodal band (CENTER), not to the equator. The pole bands miss the
-	// rows next to each pole.
-	if (!(all.completeness > 0.93) || !(all.absRelMedian < 0.0025) || !(all.within1 > 0.88) || !(all.within5 > 0.97) || !(all.normalMedianDeg < 5.5) ||
-		!(seam.completeness > 0.99*center.completeness) || !(seam.within5 > center.within5 - 0.01) ||
-		!(north.completeness > 0.8) || !(north.within5 > 0.95) || !(south.completeness > 0.75) || !(south.within5 > 0.95)) {
+	if (!SynthSphericalAtCPUBaseline(evaluator)) {
 		VERBOSE("ERROR: SyntheticSphericalTest: depth accuracy below the baseline!");
 		return false;
 	}
@@ -1272,6 +1285,16 @@ static bool SynthMixedRun(int panoWidth, const SynthDenseOptions& options, Depth
 	return true;
 }
 
+// whether the accuracy of PatchMatch on the cube faces of SynthMixedRun is at the CPU baseline on the same
+// views (`Tests mixtest 1`) less a margin
+static bool SynthMixedAtCPUBaseline(const DepthEvaluator& evaluator)
+{
+	const DepthEvaluator::Stats all(evaluator.GetStats(DepthEvaluator::ALL));
+	const DepthEvaluator::Stats center(evaluator.GetStats(DepthEvaluator::CENTER)), border(evaluator.GetStats(DepthEvaluator::BORDER));
+	return all.completeness > 0.80 && all.absRelMedian < 0.003 && all.within1 > 0.80 && all.within5 > 0.96 &&
+		all.normalMedianDeg < 3.5 && center.completeness > 0.97 && border.completeness > 0.65;
+}
+
 bool MVS::SyntheticMixedGPUTest(bool forceCPU)
 {
 	if (forceCPU || !SynthGPUAvailable()) {
@@ -1284,17 +1307,49 @@ bool MVS::SyntheticMixedGPUTest(bool forceCPU)
 	DepthEvaluator evaluator;
 	if (!SynthMixedRun(384, options, evaluator))
 		return false;
-	const DepthEvaluator::Stats all(evaluator.GetStats(DepthEvaluator::ALL));
-	const DepthEvaluator::Stats center(evaluator.GetStats(DepthEvaluator::CENTER)), border(evaluator.GetStats(DepthEvaluator::BORDER));
-	// bounds: the CPU accuracy of SynthMixedRun on the same views (`Tests mixtest 1`) less a margin
-	if (!(all.completeness > 0.80) || !(all.absRelMedian < 0.003) || !(all.within1 > 0.80) || !(all.within5 > 0.96) ||
-		!(all.normalMedianDeg < 3.5) || !(center.completeness > 0.97) || !(border.completeness > 0.65)) {
+	if (!SynthMixedAtCPUBaseline(evaluator)) {
 		VERBOSE("ERROR: SyntheticMixedGPUTest: %s depth accuracy below the CPU baseline!", SYNTH_GPU_BACKEND);
 		return false;
 	}
 	VERBOSE("SyntheticMixedGPUTest passed on %s (%s)", SYNTH_GPU_BACKEND, TD_TIMER_GET_FMT().c_str());
 	return true;
 }
+
+#ifdef _USE_OPENCL
+// what the OpenCL backend cannot estimate goes to the CPU (spherical views): the panoramas of SyntheticSphericalTest and the
+// mixed scene of SyntheticMixedGPUTest (pinhole faces with spherical neighbors) reconstructed with the OpenCL pool set up
+// must reach the accuracy of the CPU tests and not one depth-map or confidence-map may be counted on the device
+bool MVS::SyntheticSphericalCLFallbackTest(bool forceCPU)
+{
+	if (forceCPU || !CL::IsDeviceAvailable()) {
+		VERBOSE("SyntheticSphericalCLFallbackTest skipped: no OpenCL GPU");
+		return true;
+	}
+	TD_TIMER_START();
+	SynthDenseOptions options;
+	options.gpu = true;
+	const CL::Counters before(CL::GetCounters());
+	DepthEvaluator panoEvaluator, mixedEvaluator;
+	if (!SynthSphericalRun(512, 3, options, panoEvaluator, NULL) || !SynthMixedRun(384, options, mixedEvaluator))
+		return false;
+	if (!SynthSphericalAtCPUBaseline(panoEvaluator)) {
+		VERBOSE("ERROR: SyntheticSphericalCLFallbackTest: the panoramas are below the CPU baseline!");
+		return false;
+	}
+	if (!SynthMixedAtCPUBaseline(mixedEvaluator)) {
+		VERBOSE("ERROR: SyntheticSphericalCLFallbackTest: the mixed scene is below the CPU baseline!");
+		return false;
+	}
+	const CL::Counters after(CL::GetCounters());
+	if (after.numDepthMaps != before.numDepthMaps || after.numConfidenceMaps != before.numConfidenceMaps) {
+		VERBOSE("ERROR: SyntheticSphericalCLFallbackTest: %u depth-maps and %u confidence-maps of spherical scenes ran on the OpenCL device!",
+			(unsigned)(after.numDepthMaps - before.numDepthMaps), (unsigned)(after.numConfidenceMaps - before.numConfidenceMaps));
+		return false;
+	}
+	VERBOSE("SyntheticSphericalCLFallbackTest passed (%s)", TD_TIMER_GET_FMT().c_str());
+	return true;
+}
+#endif // _USE_OPENCL
 
 // the confidence recalibration on the GPU against the CPU sweep, on the same inputs: GT depths with
 // noise and outliers, random photometric confidences and the GT normals (the inputs of the last

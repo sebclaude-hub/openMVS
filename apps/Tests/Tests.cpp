@@ -266,6 +266,10 @@ int main(int argc, LPCTSTR* argv)
 				return false;
 			if (!MVS::SyntheticMixedGPUTest(forceCPU))
 				return false;
+			#ifdef _USE_OPENCL
+			if (!MVS::SyntheticSphericalCLFallbackTest(forceCPU))
+				return false;
+			#endif
 			if (!MVS::GPUConfidenceTest(forceCPU))
 				return false;
 			if (!MVS::SyntheticSphericalFusionTest())
