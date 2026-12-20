@@ -1316,6 +1316,100 @@ bool MVS::SyntheticMixedGPUTest(bool forceCPU)
 }
 
 #ifdef _USE_OPENCL
+// the OpenCL kernels' hand mirror of CameraModels.h and DepthGeometry.h (CameraModelsCL.cl) against the C++ pinhole
+// model on random inputs, evaluated on the device (as MetalModelMathTest for the Metal mirror)
+bool MVS::OpenCLModelMathTest(bool forceCPU)
+{
+	if (forceCPU || !CL::IsDeviceAvailable()) {
+		VERBOSE("OpenCLModelMathTest skipped: no OpenCL GPU");
+		return true;
+	}
+	typedef Eigen::Vector2f Vec2;
+	typedef Eigen::Vector3f Vec3;
+	typedef Eigen::Matrix3f Mat3;
+	const Pinhole<float> pin{1500.5f, 1510.25f, 959.5f, 539.75f};
+	std::mt19937 rng(11);
+	std::uniform_real_distribution<float> U(0, 1);
+	std::normal_distribution<float> N(0, 1);
+	const auto R = [&](float a, float b) { return a + (b - a)*U(rng); };
+	const auto RandomUnit = [&]() { return Vec3(N(rng), N(rng), N(rng)).normalized(); };
+	const auto Copy = [](float* dst, const float* src, int n) { std::copy(src, src+n, dst); };
+	// random points, pixels, homography columns and planes, as MetalModelMathTest draws them
+	const int numSamples(1 << 14);
+	std::vector<CL::ModelMathSample> samples(numSamples);
+	for (int i = 0; i < numSamples; ++i) {
+		CL::ModelMathSample& s = samples[i];
+		std::fill((float*)&s, (float*)(&s+1), 0.f);
+		const float pinParams[4] = {pin.fx, pin.fy, pin.cx, pin.cy};
+		Copy(s.pinhole, pinParams, 4);
+		const Vec3 X(RandomUnit()*R(0.1f, 50.f));
+		Copy(s.X, X.data(), 3);
+		s.pixel[0] = R(-0.5f, 1919.5f); s.pixel[1] = R(-0.5f, 1079.5f);
+		const Vec3 h(RandomUnit()*R(0.1f, 10.f));
+		Copy(s.h, h.data(), 3);
+		const Vec3 normal(RandomUnit());
+		Copy(s.normal, normal.data(), 3);
+		s.nDepth = R(1, 10); s.dMin = 0.01f; s.dMax = 1000.f;
+		s.depth = R(1, 10);
+		s.gradient[0] = R(-1, 1)*s.depth/pin.fx; s.gradient[1] = R(-1, 1)*s.depth/pin.fy;
+		// a pixel and a propagation neighbor of it: on its column, on its row, or off both
+		s.ipixel[0] = (int)R(0, 1919); s.ipixel[1] = (int)R(0, 1079);
+		const int offset((int)R(1, 24)), kind((int)R(0, 2.999f));
+		s.npixel[0] = s.ipixel[0] + (kind == 0 ? 0 : offset);
+		s.npixel[1] = s.ipixel[1] + (kind == 1 ? 0 : -offset);
+	}
+	if (!CL::EvaluateModelMath(samples)) {
+		VERBOSE("ERROR: OpenCLModelMathTest: the test kernel did not run!");
+		return false;
+	}
+	// the largest error of each output against the C++ model in single precision
+	const auto MaxRel = [](const float* dev, const Mat3& M) {
+		const float scale(std::max(M.cwiseAbs().maxCoeff(), 1e-30f));
+		float err(0);
+		for (int r = 0; r < 3; ++r)
+			for (int c = 0; c < 3; ++c)
+				err = std::max(err, std::abs(dev[r*3+c] - M(r,c)) / scale);
+		return err;
+	};
+	float errRay(0), errFrame(0), errProject(0), errHomography(0), errNormal(0), errInterp(0);
+	unsigned numVisibility(0);
+	for (int i = 0; i < numSamples; ++i) {
+		const CL::ModelMathSample& s = samples[i];
+		const Vec3 X(s.X[0], s.X[1], s.X[2]);
+		const Vec2 pixel(s.pixel[0], s.pixel[1]);
+		const Vec3 r(pin.Ray(pixel));
+		errRay = std::max(errRay, (Vec3(s.ray[0], s.ray[1], s.ray[2]) - r).cwiseAbs().maxCoeff());
+		errFrame = std::max(errFrame, MaxRel(s.frame, pin.RayFrame(pixel)));
+		Vec2 x;
+		numVisibility += pin.Project(X, x) != (s.visible != 0.f);
+		// relative to the magnitude of the operands of fx*n+cx (a rounding there is an ulp of max(|x|, c),
+		// not of |x| when the two terms cancel)
+		errProject = std::max(errProject, std::max(std::abs(s.projected[0] - x.x()) / std::max({1.f, std::abs(x.x()), pin.cx}), std::abs(s.projected[1] - x.y()) / std::max({1.f, std::abs(x.y()), pin.cy})));
+		// the device contracts K*h (one rounding of an FMA), relative to the magnitude of the terms as well
+		const Vec3 h(s.h[0], s.h[1], s.h[2]);
+		const Vec3 Kh(pin.PixelHomography(r)*h);
+		const Vec3 terms(std::abs(pin.fx*h.x()) + std::abs(pin.cx*h.z()), std::abs(pin.fy*h.y()) + std::abs(pin.cy*h.z()), std::abs(h.z()));
+		errHomography = std::max(errHomography, (Vec3(s.homography[0], s.homography[1], s.homography[2]) - Kh).cwiseAbs().cwiseQuotient(terms).maxCoeff());
+		const Eigen::Vector2i ix(s.ipixel[0], s.ipixel[1]), nx(s.npixel[0], s.npixel[1]);
+		const Vec3 n(NormalFromDepthGradient(pin, ix, s.depth, Vec2(s.gradient[0], s.gradient[1])));
+		errNormal = std::max(errNormal, (Vec3(s.normalOut[0], s.normalOut[1], s.normalOut[2]) - n).cwiseAbs().maxCoeff());
+		const float interpolated(InterpolatePlaneDepth(pin, ix, nx, s.nDepth, Vec3(s.normal[0], s.normal[1], s.normal[2]), s.dMin, s.dMax));
+		errInterp = std::max(errInterp, std::abs(s.interpolated - interpolated) / interpolated);
+	}
+	VERBOSE("OpenCLModelMathTest: %d samples, max error: Pinhole Ray %.2e, RayFrame %.2e, Project %.2e, PixelHomography %.2e, "
+		"NormalFromDepthGradient %.2e, InterpolatePlaneDepth %.2e; %u visibility mismatches",
+		numSamples, errRay, errFrame, errProject, errHomography, errNormal, errInterp, numVisibility);
+	// the bounds of MetalModelMathTest for the pinhole outputs (the ray as its RayFrame); the divisions of the
+	// mirror are correctly rounded, so most outputs agree to the bit, the rest to an ulp of their operands
+	if (!(errRay < 1e-5f) || !(errFrame < 1e-5f) || !(errProject < 1e-5f) || !(errHomography < 1e-5f) ||
+		!(errNormal < 1e-4f) || !(errInterp < 5e-4f) || numVisibility) {
+		VERBOSE("ERROR: OpenCLModelMathTest: the OpenCL camera models differ from CameraModels.h!");
+		return false;
+	}
+	VERBOSE("OpenCLModelMathTest passed");
+	return true;
+}
+
 // what the OpenCL backend cannot estimate goes to the CPU (spherical views): the panoramas of SyntheticSphericalTest and the
 // mixed scene of SyntheticMixedGPUTest (pinhole faces with spherical neighbors) reconstructed with the OpenCL pool set up
 // must reach the accuracy of the CPU tests and not one depth-map or confidence-map may be counted on the device

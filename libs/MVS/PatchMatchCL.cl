@@ -31,7 +31,8 @@
 
 
 // OpenCL C 1.2 kernels of the OpenCL PatchMatch backend (PatchMatchCL.cpp), embedded into the
-// library at configure time (PatchMatchCL_cl.h) and compiled at runtime by the driver.
+// library at configure time (PatchMatchCL_cl.h) and compiled at runtime by the driver, after the camera
+// models of CameraModelsCL.cl (pinhole only; div_cr and sqrt_cr are there too).
 //
 // The scoring is the one of PatchMatchCUDA.cu (pinhole views), with two numerically stable but
 // mathematically identical rewrites, so that the result agrees with a float reference on (almost)
@@ -135,14 +136,12 @@ typedef struct {
 
 // F U N C T I O N S ///////////////////////////////////////////////
 
-// quotient a/b correctly rounded on a device without CL_FP_CORRECTLY_ROUNDED_DIVIDE_SQRT: the default
-// quotient (up to 2.5 ulp in OpenCL C 1.2) corrected with its exact remainder and the reciprocal;
-// normal range only (denormals are flushed anyway)
-inline float div_cr(const float a, const float b)
+// the pinhole model of a view (as CUDA's camera.Model<PinholeModel>())
+inline PinholeModel ViewPinhole(__constant const View* view)
 {
-	const float q = a / b;
-	const float r = fma(-q, b, a);
-	return fma(r, 1.f / b, q);
+	PinholeModel m;
+	m.fx = view->fx; m.fy = view->fy; m.cx = view->cx; m.cy = view->cy;
+	return m;
 }
 
 // bilinear interpolation with texel centers at i+0.5, the coordinates clamped to [-1, size] (NaN -> -1),
@@ -244,7 +243,8 @@ float ScoreNCC(const RefPatchCache* cache, const float sumTrg, const float sumTr
 }
 
 // ScorePlane, pinhole: the homography of the plane (normal, depth at p) maps the reference ray frame
-// F = [1/fx 0 u; 0 1/fy v; 0 0 1] of p into the view, HF = R*F + t*(n^T*F)/(n^T*X), M = K_view*HF;
+// F = [1/fx 0 u; 0 1/fy v; 0 0 1] of p into the view, HF = R*F + t*(n^T*F)/(n^T*X), M = K_view*HF
+// (K_view the view's PixelHomography);
 // the target patch sums are centered on the target center texel
 float ScorePlane(const RefPatchCache* cache, const float ifx, const float ify, const float u, const float v,
 	__constant const View* view, __read_only image2d_array_t images, const float4 plane, const float lowDepth)
@@ -263,11 +263,13 @@ float ScorePlane(const RefPatchCache* cache, const float ifx, const float ify, c
 	}
 	if (HF[8] <= 0.f)
 		return fBadCost; // the patch center behind the view
+	const PinholeModel K = ViewPinhole(view);
 	float M[9];
 	for (int c = 0; c < 3; ++c) {
-		M[c] = view->fx * HF[c] + view->cx * HF[6 + c];
-		M[3 + c] = view->fy * HF[3 + c] + view->cy * HF[6 + c];
-		M[6 + c] = HF[6 + c];
+		const float3 col = PinholePixelHomographyMul(K, (float3)(HF[c], HF[3 + c], HF[6 + c]));
+		M[c] = col.x;
+		M[3 + c] = col.y;
+		M[6 + c] = col.z;
 	}
 	const float invZc = 1.f / M[8];
 	const float ptX = M[2] * invZc, ptY = M[5] * invZc;
@@ -304,6 +306,7 @@ float ScorePlane(const RefPatchCache* cache, const float ifx, const float ify, c
 // GeometricConsistencyWeight: the forward-backward reprojection error of p through the view's depth-map,
 // sqrt(d^2 + 2d) saturated at maxDist; the backprojected offset follows directly from the relative depth
 // error e and the view center C, which avoids the cancellation of two absolute pixel positions
+// (through the pinhole reference, focal lengths fx0, fy0)
 float GeometricConsistencyWeight(const float fx0, const float fy0, const float u, const float v,
 	__constant const View* view, __read_only image2d_array_t depths, const float depth)
 {
@@ -318,16 +321,15 @@ float GeometricConsistencyWeight(const float fx0, const float fy0, const float u
 		X1x = (view->R[0] * X0x + (view->R[1] * X0y + view->R[2] * X0z)) + view->t[0];
 		X1y = (view->R[3] * X0x + (view->R[4] * X0y + view->R[5] * X0z)) + view->t[1];
 		X1z = (view->R[6] * X0x + (view->R[7] * X0y + view->R[8] * X0z)) + view->t[2];
-		const float invZ = div_cr(1.f, X1z);
-		const float x1x = view->fx * (X1x * invZ) + view->cx, x1y = view->fy * (X1y * invZ) + view->cy;
-		if (!(X1z > 0.f))
+		float2 x1;
+		if (!PinholeProject(ViewPinhole(view), (float3)(X1x, X1y, X1z), &x1))
 			return maxDist;
 		#if GEGENPROBE_GEO
 		const float texelOffset = 0.f;
 		#else
 		const float texelOffset = 0.5f;
 		#endif
-		depth1 = Bilinear(depths, view->depthLayer, view->width, view->height, x1x + texelOffset, x1y + texelOffset);
+		depth1 = Bilinear(depths, view->depthLayer, view->width, view->height, x1.x + texelOffset, x1.y + texelOffset);
 	}
 	if (depth1 == 0.f)
 		return maxDist;
@@ -343,14 +345,14 @@ float GeometricConsistencyWeight(const float fx0, const float fy0, const float u
 	return r < maxDist ? r : maxDist;
 }
 
-// the reference ray frame at pixel (x, y): u, v and 1/fx, 1/fy, correctly rounded (first stage)
+// the reference ray frame at pixel (x, y) (Pinhole::RayFrame): the ray (u, v, 1) and 1/fx, 1/fy
 void RefRayFrame(__constant const View* ref, const int x, const int y, float* u, float* v, float* ifx, float* ify)
 {
-	#pragma OPENCL FP_CONTRACT OFF
-	*u = div_cr((float)x - ref->cx, ref->fx);
-	*v = div_cr((float)y - ref->cy, ref->fy);
-	*ifx = div_cr(1.f, ref->fx);
-	*ify = div_cr(1.f, ref->fy);
+	const Matrix3 F = PinholeRayFrame(ViewPinhole(ref), (float2)((float)x, (float)y));
+	*u = F.col[2].x;
+	*v = F.col[2].y;
+	*ifx = F.col[0].x;
+	*ify = F.col[1].y;
 }
 
 
@@ -413,15 +415,6 @@ inline float RandUniform(uint* state)
 	*state = s;
 	const uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
 	return (float)(((w >> 22u) ^ w) & 0x00FFFFFFu) * 5.9604644775390625e-8f; // 2^-24
-}
-
-// sqrt(x) correctly rounded for x > 0 (the device's sqrt may be 1 ulp off): one Newton step on the exact
-// residual
-inline float sqrt_cr(const float x)
-{
-	const float s = sqrt(x);
-	const float r = fma(-s, s, x);
-	return fma(r, 0.5f / s, s);
 }
 
 // n^T*ray of a normal and the viewing ray (u, v, 1) of the pixel, summed as the host's Eigen dot product
@@ -596,35 +589,6 @@ inline float3 Div3(const float3 a, const float b)
 	return (float3)(div_cr(a.x, b), div_cr(a.y, b), div_cr(a.z, b));
 }
 
-// SEACAVE::InterpolatePlaneDepth, pinhole: the depth at pixel (x, y) of the plane through the neighbor pixel
-// (nx, ny) at depth nDepth with the given normal; a neighbor on the same column or row is intersected in
-// that slice, any other one along the ray through (x, y); nDepth if the plane is parallel to the ray or the
-// depth falls outside [dMin, dMax]
-float InterpolatePlaneDepth(__constant const View* ref, const int x, const int y, const int nx, const int ny,
-	const float nDepth, const float3 n, const float dMin, const float dMax)
-{
-	#pragma OPENCL FP_CONTRACT OFF
-	float num, denom;
-	if (x == nx) {
-		const float rayY = div_cr((float)y - ref->cy, ref->fy);
-		const float nRayY = div_cr((float)ny - ref->cy, ref->fy);
-		denom = n.z + rayY * n.y;
-		num = nDepth * (n.z + nRayY * n.y);
-	} else if (y == ny) {
-		const float rayX = div_cr((float)x - ref->cx, ref->fx);
-		const float nRayX = div_cr((float)nx - ref->cx, ref->fx);
-		denom = n.z + rayX * n.x;
-		num = nDepth * (n.z + nRayX * n.x);
-	} else {
-		num = Dot3(n, (float3)(div_cr(nDepth * ((float)nx - ref->cx), ref->fx), div_cr(nDepth * ((float)ny - ref->cy), ref->fy), nDepth));
-		denom = Dot3(n, (float3)(div_cr((float)x - ref->cx, ref->fx), div_cr((float)y - ref->cy, ref->fy), 1.f));
-	}
-	if (fabs(denom) < FLT_EPSILON)
-		return nDepth;
-	const float depth = div_cr(num, denom);
-	return depth >= dMin && depth <= dMax ? depth : nDepth;
-}
-
 // AggregateMultiViewScores: the mean cost over the NUM_SAMPLES view draws
 inline float AggregateMultiViewScores(const uint* viewWeights, const float* costVector)
 {
@@ -696,15 +660,6 @@ float3 PerturbedNormal(const float u, const float v, const float3 n, uint* rs)
 	return DotRay(np, u, v) >= 0.f ? n : np;
 }
 
-// SEACAVE::NormalFromDepthGradient, pinhole, normalized as Eigen does
-float3 NormalFromDepthGradient(__constant const View* ref, const int x, const int y, const float depth, const float gx, const float gy)
-{
-	#pragma OPENCL FP_CONTRACT OFF
-	const float3 n = (float3)(ref->fx * gx, ref->fy * gy, ((ref->cx - (float)x) * gx + (ref->cy - (float)y) * gy) - depth);
-	const float sq = Dot3(n, n);
-	return sq > 0.f ? Div3(n, sqrt_cr(sq)) : n;
-}
-
 // ProcessPixel (PatchMatchCUDA.cu, ACMH): one work-item per pixel of the given color ((x + y + parity) even,
 // parity 0 = black) of the rows y0 + get_global_id(1); reads planes, costs and selectedViews of the other
 // color only, so the result depends neither on the bands nor on their order
@@ -762,7 +717,7 @@ __kernel void ProcessPixel(__constant const View* views, __constant const Params
 		if (valid[posId]) {
 			positions[posId] = bestY * width + bestX;
 			float4 plane = planes[positions[posId]];
-			plane.w = InterpolatePlaneDepth(ref, x, y, bestX, bestY, plane.w, plane.xyz, params->fDepthMin, params->fDepthMax);
+			plane.w = PinholeInterpolatePlaneDepth(ViewPinhole(ref), (int2)(x, y), (int2)(bestX, bestY), plane.w, plane.xyz, params->fDepthMin, params->fDepthMax);
 			neighborDepths[posId] = plane.w;
 			MultiViewScorePlane(&cache, ifx, ify, u, v, views, images, depths, plane, lowDepth, costArray[posId]);
 		}
@@ -849,7 +804,7 @@ __kernel void ProcessPixel(__constant const View* views, __constant const Params
 			sumW += w;
 			sumN += nbPlane.xyz * w;
 			const float dw = nbPlane.w * w;
-			sumX += (float3)(div_cr((float)nc - ref->cx, ref->fx) * dw, div_cr((float)nr - ref->cy, ref->fy) * dw, dw);
+			sumX += PinholeRay(ViewPinhole(ref), (float2)((float)nc, (float)nr)) * dw;
 		}
 		const float normN = sqrt_cr(Dot3(sumN, sumN));
 		if (sumW > 1e-4f && normN > 1e-3f * sumW) {
@@ -911,7 +866,7 @@ __kernel void ProcessPixel(__constant const View* views, __constant const Params
 		// DepthPlaneFit over the offsets (0,-1), (0,1), (-1,0), (1,0): the gradient is half the central difference
 		const float d0 = planes[neighborPositions[0]].w - depth, d1 = planes[neighborPositions[1]].w - depth;
 		const float d2 = planes[neighborPositions[2]].w - depth, d3 = planes[neighborPositions[3]].w - depth;
-		surfaceNormal = NormalFromDepthGradient(ref, x, y, depth, (d3 - d2) * 0.5f, (d1 - d0) * 0.5f);
+		surfaceNormal = PinholeNormalFromDepthGradient(ViewPinhole(ref), (int2)(x, y), depth, (float2)((d3 - d2) * 0.5f, (d1 - d0) * 0.5f));
 		numValidPlanes = 4;
 	}
 	for (int i = 0; i < numValidPlanes; ++i) {

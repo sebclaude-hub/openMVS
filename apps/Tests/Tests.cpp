@@ -267,6 +267,8 @@ int main(int argc, LPCTSTR* argv)
 			if (!MVS::SyntheticMixedGPUTest(forceCPU))
 				return false;
 			#ifdef _USE_OPENCL
+			if (!MVS::OpenCLModelMathTest(forceCPU))
+				return false;
 			if (!MVS::SyntheticSphericalCLFallbackTest(forceCPU))
 				return false;
 			#endif

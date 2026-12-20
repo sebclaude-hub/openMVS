@@ -63,11 +63,12 @@ if(_USE_METAL)
 	LIST(APPEND LIBRARY_FILES_C "${CMAKE_CURRENT_SOURCE_DIR}/PatchMatchMetal.mm")
 endif()
 
-# OpenCL backend: the kernels (PatchMatchCL.cl, ConfidenceCL.cl, SceneRefineCL.cl) are the single source of truth; embed each
+# OpenCL backend: the kernels (PatchMatchCL.cl, ConfidenceCL.cl, SceneRefineCL.cl) and the camera models in front of each of
+# them (CameraModelsCL.cl, see CL::Device::BuildProgram) are the single source of truth; embed each
 # as a byte array (no string-literal length limits, no escaping) in <name>_cl.h in the build dir at
 # configure time, compiled at runtime by the OpenCL driver
 if(_USE_OPENCL)
-	foreach(_CL_NAME PatchMatchCL ConfidenceCL SceneRefineCL)
+	foreach(_CL_NAME CameraModelsCL PatchMatchCL ConfidenceCL SceneRefineCL)
 		set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${_CL_NAME}.cl")
 		file(READ "${CMAKE_CURRENT_SOURCE_DIR}/${_CL_NAME}.cl" _CL_HEX HEX)
 		string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _CL_BYTES "${_CL_HEX}")

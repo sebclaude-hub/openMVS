@@ -74,6 +74,33 @@ struct Counters {
 };
 MVS_API Counters GetCounters();
 
+// the inputs and outputs of the kernels' hand mirror of CameraModels.h and DepthGeometry.h (CameraModelsCL.cl)
+// evaluated on the device (EvaluateModelMath); CameraModelsCL.cl holds the same struct
+struct ModelMathSample {
+	// inputs
+	float pinhole[4];         // Pinhole fx, fy, cx, cy
+	float X[3];               // a camera-frame point
+	float pixel[2];           // a pixel
+	float h[3];               // a column the pixel homography maps
+	float normal[3];          // a plane normal
+	float nDepth, dMin, dMax;
+	float depth, gradient[2];
+	int ipixel[2], npixel[2]; // a pixel and a neighbor of it
+	// outputs
+	float ray[3];             // Ray(pixel)
+	float frame[9];           // RayFrame(pixel), row-major
+	float projected[2];       // Project(X)
+	float visible;            // its return value (0 or 1)
+	float homography[3];      // PixelHomography(ray)*h
+	float normalOut[3];       // NormalFromDepthGradient(pinhole, ipixel, depth, gradient)
+	float interpolated;       // InterpolatePlaneDepth(pinhole, ipixel, npixel, nDepth, normal, dMin, dMax)
+};
+static_assert(sizeof(ModelMathSample) == 47*sizeof(float), "ModelMathSample must match the layout of CameraModelsCL.cl");
+
+// evaluates the camera models of the kernels on the samples' inputs (test kernel TestModelMath of
+// CameraModelsCL.cl) on the requested device; false if there is no device or the kernel does not build or run
+MVS_API bool EvaluateModelMath(std::vector<ModelMathSample>& samples);
+
 class MVS_API PatchMatch {
 public:
 	struct Params {

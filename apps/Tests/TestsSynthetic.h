@@ -201,6 +201,10 @@ bool SyntheticMixedGPUTest(bool forceCPU);
 // SyntheticMixedGPUTest): the CPU fallback reaches the CPU accuracy and no map is estimated on the device;
 // skipped without a GPU
 bool SyntheticSphericalCLFallbackTest(bool forceCPU);
+
+// the OpenCL kernels' hand mirror of CameraModels.h and DepthGeometry.h (CameraModelsCL.cl) against the
+// C++ pinhole model on random inputs, evaluated on the device; skipped without a GPU
+bool OpenCLModelMathTest(bool forceCPU);
 #endif
 
 // the confidence recalibration on the GPU (CUDA, or Metal on Apple) against the CPU sweep on the same

@@ -37,6 +37,8 @@
 #include <fstream>
 #include <mutex>
 
+#include "CameraModelsCL_cl.h" // kCameraModelsCL: the embedded CameraModelsCL.cl
+
 using namespace MVS;
 
 
@@ -205,8 +207,10 @@ cl_program CL::Device::BuildProgram(std::string options, const char* src, const 
 		if (first)
 			VERBOSE("OpenCL: extra kernel build options '%s' set by OPENMVS_OPENCL_BUILD_OPTIONS", extra);
 	}
+	// the camera models in front of the kernels, whose lines are then counted from 1 again (build log)
+	const char* sources[3] = {kCameraModelsCL, "\n#line 1\n", src};
 	cl_int err;
-	cl_program prog = clCreateProgramWithSource(context, 1, &src, NULL, &err);
+	cl_program prog = clCreateProgramWithSource(context, 3, sources, NULL, &err);
 	if (err != CL_SUCCESS) {
 		VERBOSE("error: OpenCL program not created (%d)", err);
 		return NULL;

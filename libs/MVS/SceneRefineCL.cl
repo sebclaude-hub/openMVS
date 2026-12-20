@@ -36,8 +36,8 @@
 //
 // The vertices are packed float triples and the faces packed uint triples (Mesh::Vertex, Mesh::Face), read
 // with vload3. Nothing is contracted into fused multiply-adds, and the divisions and square roots that CUDA
-// rounds correctly (its defaults) are correctly rounded here too (div_cr, sqrt_cr): the device reports no
-// correctly rounded single precision division.
+// rounds correctly (its defaults) are correctly rounded here too (div_cr, sqrt_cr of CameraModelsCL.cl, which
+// is built in front of this file): the device reports no correctly rounded single precision division.
 //
 // The kernels in the order of one evaluation: the rasterization of the mesh into the views
 // (VertexOutcodes, ListFaceCandidates, ProjectMeshDepth/Face/Owners), per reference view its owner list (CountOwners, ScanViewCounts,
@@ -90,22 +90,6 @@ typedef struct {
 	float C[3];
 	int width, height;
 } Camera;
-
-// a/b correctly rounded (one Newton step on the residual, exact with fma)
-inline float div_cr(const float a, const float b)
-{
-	const float q = a / b;
-	const float r = fma(-q, b, a);
-	return fma(r, 1.f / b, q);
-}
-
-// sqrt(x) correctly rounded
-inline float sqrt_cr(const float x)
-{
-	const float s = sqrt(x);
-	const float r = fma(-s, s, x);
-	return fma(r, 0.5f / s, s);
-}
 
 inline float3 Div3(const float3 v, const float s)
 {

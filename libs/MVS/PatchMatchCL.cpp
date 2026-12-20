@@ -728,6 +728,36 @@ CL::Counters CL::GetCounters()
 	return counters;
 }
 
+bool CL::EvaluateModelMath(std::vector<ModelMathSample>& samples)
+{
+	ASSERT(!samples.empty());
+	const std::shared_ptr<Device> dev(AcquireDevice());
+	if (!dev || !dev->valid)
+		return false;
+	const cl_program prog = dev->BuildProgram(PATCHMATCHCL_BUILD_OPTIONS " -DMODEL_MATH_TEST", "", "camera-model test");
+	if (prog == NULL)
+		return false;
+	cl_int err;
+	const cl_kernel kernel = clCreateKernel(prog, "TestModelMath", &err);
+	CL_CHECK(err);
+	const cl_command_queue queue = clCreateCommandQueue(dev->context, dev->device, 0, &err);
+	CL_CHECK(err);
+	const size_t size(sizeof(ModelMathSample)*samples.size());
+	const cl_mem buffer = clCreateBuffer(dev->context, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, size, samples.data(), &err);
+	CL_CHECK(err);
+	const cl_int numSamples((cl_int)samples.size());
+	CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem), &buffer));
+	CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_int), &numSamples));
+	const size_t local(64), global((samples.size() + local - 1) / local * local);
+	CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 1, NULL, &global, &local, 0, NULL, NULL));
+	CL_CHECK(clEnqueueReadBuffer(queue, buffer, CL_TRUE, 0, size, samples.data(), 0, NULL, NULL));
+	clReleaseMemObject(buffer);
+	clReleaseCommandQueue(queue);
+	clReleaseKernel(kernel);
+	clReleaseProgram(prog);
+	return true;
+}
+
 bool CL::IsDeviceAvailable()
 {
 	return SelectDevice() != NULL;

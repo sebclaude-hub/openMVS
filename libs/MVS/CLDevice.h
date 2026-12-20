@@ -96,9 +96,9 @@ struct Device {
 	explicit Device(cl_device_id);
 	~Device();
 
-	// builds embedded kernels (src) with the given options and those of OPENMVS_OPENCL_BUILD_OPTIONS (for
-	// measurements only); the build log is reported on failure (name: what the kernels are), the device at
-	// the first build; NULL on failure
+	// builds embedded kernels (src) after the camera models (CameraModelsCL.cl) with the given options and those
+	// of OPENMVS_OPENCL_BUILD_OPTIONS (for measurements only); the build log is reported on failure (name: what
+	// the kernels are), the device at the first build; NULL on failure
 	cl_program BuildProgram(std::string options, const char* src, const char* name);
 
 private:
