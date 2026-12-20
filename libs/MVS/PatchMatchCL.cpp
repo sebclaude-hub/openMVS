@@ -157,7 +157,6 @@ enum KernelModel { MODEL_PINHOLE };
 // from the shader cache (~50 ms each).
 struct SharedDevice {
 	std::shared_ptr<CL::Device> dev;
-	cl_program program = NULL; // without NUM_VIEWS: only ScoreSamples, the check that the kernels build
 	bool valid = false;
 	std::mutex mutex;
 	// the row bands (under mutex): by reference width, the largest ratio of the time of the first
@@ -166,23 +165,26 @@ struct SharedDevice {
 
 	explicit SharedDevice(const std::shared_ptr<CL::Device>& _dev) : dev(_dev) {
 		ASSERT(dev && dev->valid);
-		program = dev->BuildProgram(PATCHMATCHCL_BUILD_OPTIONS, kPatchMatchCL, "PatchMatch");
-		if (program == NULL)
-			return;
-		valid = true;
-	}
-	~SharedDevice() {
-		if (program)
-			clReleaseProgram(program);
+		// the check that the kernels build on this device, with the smallest configuration (one neighbor view, with
+		// the geometric consistency): a failure leaves the instances invalid, so that the CPU takes over, while a
+		// failing program of a worker below ends the process (a defect of the kernels, not of the device)
+		if (const cl_program check = BuildProgram(1, true, MODEL_PINHOLE)) {
+			clReleaseProgram(check);
+			valid = true;
+		}
 	}
 
+	// the program of the kernels for numViews neighbor views and a camera model, NULL if it does not build
+	cl_program BuildProgram(int numViews, bool bGeom, KernelModel model) {
+		const std::string options = String::FormatString("%s -DNUM_VIEWS=%d -DGEOM=%d -DMODEL=%d", PATCHMATCHCL_BUILD_OPTIONS, numViews, bGeom ? 1 : 0, (int)model);
+		return dev->BuildProgram(options, kPatchMatchCL, "PatchMatch");
+	}
 	// a worker's program of the kernels for numViews neighbor views and a camera model (see above why per worker)
 	cl_program BuildPatchMatchProgram(int numViews, bool bGeom, KernelModel model) {
 		TIMER_START();
-		const std::string options = String::FormatString("%s -DNUM_VIEWS=%d -DGEOM=%d -DMODEL=%d", PATCHMATCHCL_BUILD_OPTIONS, numViews, bGeom ? 1 : 0, (int)model);
-		const cl_program prog = dev->BuildProgram(options, kPatchMatchCL, "PatchMatch");
+		const cl_program prog = BuildProgram(numViews, bGeom, model);
 		if (prog == NULL)
-			exit(EXIT_FAILURE); // the program without NUM_VIEWS built, so this is a defect of the kernels
+			exit(EXIT_FAILURE); // the check in the constructor built the smallest configuration, so this is a defect of the kernels
 		VERBOSE("OpenCL PatchMatch program for %d views%s built in %.0f ms",
 			numViews, bGeom ? " with geometric consistency" : "", (double)TIMER_GET());
 		return prog;
