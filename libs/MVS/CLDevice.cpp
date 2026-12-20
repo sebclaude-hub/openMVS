@@ -144,12 +144,6 @@ void CL::DeviceMemory(cl_device_id device, size_t& freeMemory, size_t& totalMemo
 	ASSERT(device != NULL);
 	totalMemory = (size_t)DeviceInfo<cl_ulong>(device, CL_DEVICE_GLOBAL_MEM_SIZE);
 	freeMemory = totalMemory;
-	// for tests only: pretend this much device memory is free (also more than there is, to force a worker count)
-	if (const char* const testFree = getenv("OPENMVS_OPENCL_TEST_FREE_MB")) {
-		freeMemory = (size_t)std::strtoull(testFree, NULL, 10) << 20;
-		VERBOSE("OpenCL: free device memory set to %u MiB by OPENMVS_OPENCL_TEST_FREE_MB", (unsigned)(freeMemory >> 20));
-		return;
-	}
 	// the memory counters of the amdgpu kernel driver (what other processes hold is not free); OpenCL itself
 	// only reports the size
 	if (DeviceInfoString(device, CL_DEVICE_EXTENSIONS).find("cl_khr_pci_bus_info") == String::npos)
@@ -194,17 +188,10 @@ CL::Device::~Device()
 		clReleaseContext(context);
 }
 
-cl_program CL::Device::BuildProgram(std::string options, const char* src, const char* name)
+cl_program CL::Device::BuildProgram(const std::string& options, const char* src, const char* name)
 {
 	TIMER_START();
 	const bool first = !built.exchange(true);
-	// for measurements only: extra build options of the kernels (ex. -DHW_FILTER=0, see PatchMatchCL.cl)
-	if (const char* const extra = getenv("OPENMVS_OPENCL_BUILD_OPTIONS")) {
-		options += ' ';
-		options += extra;
-		if (first)
-			VERBOSE("OpenCL: extra kernel build options '%s' set by OPENMVS_OPENCL_BUILD_OPTIONS", extra);
-	}
 	cl_int err;
 	cl_program prog = clCreateProgramWithSource(context, 1, &src, NULL, &err);
 	if (err != CL_SUCCESS) {

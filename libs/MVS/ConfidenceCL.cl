@@ -47,20 +47,10 @@
 //
 // Nothing here is contracted into fused multiply-adds, as on the CPU; exp and sqrt are single precision
 // (the CPU sweep evaluates exp in double), so the result differs from the CPU sweep by rounding only.
-//
-// Build options:
-//   -DGEGENPROBE_CONF=1  counter-check of the tests only: CONFIRM_SIN_ANGLE 0.5 instead of sin(20 deg)
 
 #pragma OPENCL FP_CONTRACT OFF
 
-#ifndef GEGENPROBE_CONF
-#define GEGENPROBE_CONF 0
-#endif
-#if GEGENPROBE_CONF
-#define CONFIRM_SIN_ANGLE 0.5f
-#else
 #define CONFIRM_SIN_ANGLE 0.34202014f // sin(20 deg): triangulation angle of a full vote (ConfidenceRefine.h)
-#endif
 
 // the parameters of a reference (ConfParams of PatchMatchCL.cpp), passed by value
 typedef struct {

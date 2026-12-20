@@ -51,15 +51,6 @@
 //
 // Build options set by the host (SceneRefineCL.cpp, from SceneRefineCommon.h, so the constants cannot drift):
 //   BORDER, HALF_SIZE (Refine::Border, Refine::HalfSize), MIN_WINDOW_COUNT, VAR_FLOOR, RELIABILITY_VAR_OFFSET
-// Optional:
-//   -DHW_FILTER=1 (default) image B sampled with the hardware bilinear filter like CUDA's tex2D; -DHW_FILTER=0 the
-//                 software bilinear interpolation (the checks against the CPU, ENTWURF 10.14 Nr. 3)
-// Build options (negative tests only, never in production):
-//   -DGEGENPROBE_RASTER=1 ProjectMeshFace takes the largest face id instead of the smallest
-//   -DGEGENPROBE_REFINE=1 ComputeWindowStats flips the sign of the per-pixel photometric term
-//   -DGEGENPROBE_FACELIST=1 ListFaceCandidates leaves every 997th candidate face out of the list of the three passes
-//   -DGEGENPROBE_BIGFACE=1 the group kernels of the big faces (ProjectMesh*Big, AccumulateFacePhotoBig) do nothing
-//   -DGEGENPROBE_OUTCODE=1 VertexOutcodes moves the right bound of the view 8 pixels inwards (rejects faces it must keep)
 
 #pragma OPENCL FP_CONTRACT OFF
 
@@ -67,18 +58,6 @@
 
 #if !defined(BORDER) || !defined(HALF_SIZE) || !defined(MIN_WINDOW_COUNT) || !defined(VAR_FLOOR) || !defined(RELIABILITY_VAR_OFFSET)
 #error "BORDER, HALF_SIZE, MIN_WINDOW_COUNT, VAR_FLOOR and RELIABILITY_VAR_OFFSET have to be defined by the host"
-#endif
-#ifndef HW_FILTER
-#define HW_FILTER 1
-#endif
-#ifndef GEGENPROBE_REFINE
-#define GEGENPROBE_REFINE 0
-#endif
-#ifndef GEGENPROBE_FACELIST
-#define GEGENPROBE_FACELIST 0
-#endif
-#ifndef GEGENPROBE_OUTCODE
-#define GEGENPROBE_OUTCODE 0
 #endif
 #define WINDOW_AREA ((2*HALF_SIZE+1)*(2*HALF_SIZE+1))
 
@@ -370,11 +349,7 @@ inline uint VertexOutcode(const Camera* cam, const float3 X)
 		return OC_BEHIND;
 	if (!isfinite(p.x) || !isfinite(p.y))
 		return 0u;
-	#if GEGENPROBE_OUTCODE
-	const int xLast = cam->width - BORDER - 9; // counter-check: rejects faces within the last 8 columns
-	#else
 	const int xLast = cam->width - BORDER - 1;
-	#endif
 	uint code = 0u;
 	if (convert_int_sat_rtn(p.x + 0.5f) < BORDER) // FaceBBox's ixMax below its ixMin floor
 		code |= OC_LEFT;
@@ -420,11 +395,7 @@ void ListFaceCandidates(
 		groupCount = 0;
 	barrier(CLK_LOCAL_MEM_FENCE);
 	bool bCand = false;
-	#if GEGENPROBE_FACELIST
-	if (i < numFaces && f % 997 != 0) { // counter-check of the list: some candidate faces are missing from the passes
-	#else
 	if (i < numFaces) {
-	#endif
 		const uint3 face = vload3(i, orderedFaces);
 		const uint c0 = outcodes[face.x], c1 = outcodes[face.y], c2 = outcodes[face.z];
 		bCand = ((c0 | c1 | c2) & OC_BEHIND) == 0u && (c0 & c1 & c2) == 0u;
@@ -476,11 +447,7 @@ inline void RasterFace(const ProjectedFace* pf, const int ixMin, const int ixMax
 				continue;
 			const int pixIdx = iy*width + ix;
 			if (depthBits[pixIdx] == as_uint(depth)) {
-				#if GEGENPROBE_RASTER
-				atomic_max(&faceMap[pixIdx], f); // counter-check of the rasterization test: never replaces NO_ID
-				#else
 				atomic_min(&faceMap[pixIdx], f);
-				#endif
 			}
 		}
 	}
@@ -597,12 +564,8 @@ __kernel void ProjectMeshOwners(
 // list overflowed, see above). The face passed ProjectFace and FaceBBox in pass 1, the same tests here
 inline uint BigListed(__global const uint* restrict bigCount, const uint bigCapacity, const bool bOverflowToo)
 {
-	#if GEGENPROBE_BIGFACE
-	return 0u; // counter-check: the big faces are not rasterized (nor accumulated)
-	#else
 	const uint count = *bigCount;
 	return count <= bigCapacity ? count : (bOverflowToo ? bigCapacity : 0u);
-	#endif
 }
 
 __kernel __attribute__((reqd_work_group_size(RASTER_GROUP, 1, 1)))
@@ -927,30 +890,8 @@ inline float3 TableRay(__global const float* restrict rays, const int width, con
 // CPU's TImage::sample at integers: the callers add 0.5. A view's image fills the top-left corner of its slot
 // (SceneRefineCL.cpp, ImageSlot), the camera has its size; every sample lies at least BORDER-0.5 pixels inside
 // the view (ImageMeshWarp's border rule), so the clamp never reaches the slot's edge
-#if HW_FILTER
 __constant sampler_t linearSampler = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_LINEAR;
-#define SAMPLE(img, cam, sx, sy) read_imagef(img, linearSampler, (float2)((sx), (sy))).x
-#else
-// bilinear interpolation in software, the texel indices clamped to the view like the hardware's
-// CLK_ADDRESS_CLAMP_TO_EDGE (PatchMatchCL.cl's Bilinear)
-inline float Bilinear(__read_only image2d_t img, const int w, const int h, const float x, const float y)
-{
-	float xb = x - 0.5f, yb = y - 0.5f;
-	xb = xb > -1.f ? (xb < (float)w ? xb : (float)w) : -1.f;
-	yb = yb > -1.f ? (yb < (float)h ? yb : (float)h) : -1.f;
-	const float x0f = floor(xb), y0f = floor(yb);
-	const float a = xb - x0f, b = yb - y0f;
-	const int x0 = (int)x0f, y0 = (int)y0f;
-	const int i0 = clamp(x0, 0, w - 1), i1 = clamp(x0 + 1, 0, w - 1);
-	const int j0 = clamp(y0, 0, h - 1), j1 = clamp(y0 + 1, 0, h - 1);
-	const float t00 = read_imagef(img, (int2)(i0, j0)).x, t10 = read_imagef(img, (int2)(i1, j0)).x;
-	const float t01 = read_imagef(img, (int2)(i0, j1)).x, t11 = read_imagef(img, (int2)(i1, j1)).x;
-	const float top = (1.f - a) * t00 + a * t10;
-	const float bottom = (1.f - a) * t01 + a * t11;
-	return (1.f - b) * top + b * bottom;
-}
-#define SAMPLE(img, cam, sx, sy) Bilinear(img, (cam)->width, (cam)->height, (sx), (sy))
-#endif
+#define SAMPLE(img, sx, sy) read_imagef(img, linearSampler, (float2)((sx), (sy))).x
 
 // ImageMeshWarp: one work-item per pixel of A, image B warped into A through the mesh, and the mask of the
 // pixels that made it (the CPU's MeshRefine::ImageMeshWarp, CUDA's kernelImageMeshWarp). A rejected pixel stays 0
@@ -998,7 +939,7 @@ __kernel void ImageMeshWarp(
 				if (idxFaceB != NO_ID &&
 					PixelDepth(vertices, faces, idxFaceB, &camB, tapX, tapY)*1.0002f >= pz &&
 					(!hasKeepB || keepB[tapIdxB])) {
-					convergePix = SAMPLE(imageB, &camB, xB + 0.5f, yB + 0.5f);
+					convergePix = SAMPLE(imageB, xB + 0.5f, yB + 0.5f);
 					convergeMask = 1;
 				}
 			}
@@ -1097,8 +1038,8 @@ inline bool ComputePhotoPixel(const float3 camRay, const float depth, const floa
 	float dx, dy;
 	if (gradMode == 1) {
 		const float u = projB.x + 0.5f, v = projB.y + 0.5f;
-		dx = 0.5f*(SAMPLE(imageB, camB, u + 1.f, v) - SAMPLE(imageB, camB, u - 1.f, v));
-		dy = 0.5f*(SAMPLE(imageB, camB, u, v + 1.f) - SAMPLE(imageB, camB, u, v - 1.f));
+		dx = 0.5f*(SAMPLE(imageB, u + 1.f, v) - SAMPLE(imageB, u - 1.f, v));
+		dy = 0.5f*(SAMPLE(imageB, u, v + 1.f) - SAMPLE(imageB, u, v - 1.f));
 	} else if (gradMode == 3) {
 		// the derivative of the bilinear interpolant from the four texels around the point
 		const int x0 = (int)floor(projB.x), y0 = (int)floor(projB.y);
@@ -1108,15 +1049,12 @@ inline bool ComputePhotoPixel(const float3 camRay, const float depth, const floa
 		dx = (1.f - fy)*(v01 - v00) + fy*(v11 - v10);
 		dy = (1.f - fx)*(v10 - v00) + fx*(v11 - v01);
 	} else {
-		dx = SAMPLE(gradXB, camB, projB.x + 0.5f, projB.y + 0.5f);
-		dy = SAMPLE(gradYB, camB, projB.x + 0.5f, projB.y + 0.5f);
+		dx = SAMPLE(gradXB, projB.x + 0.5f, projB.y + 0.5f);
+		dy = SAMPLE(gradYB, projB.x + 0.5f, projB.y + 0.5f);
 	}
 	// 3D gradient = dzncc * J^T * [dx, dy], projected along the view direction and scaled by 1/dot(viewDir, normal)
 	const float3 grad = dz*(dx*dudX + dy*dvdX);
 	*g = regScale*div_cr(Dot3(grad, viewDir), viewDotNormal);
-	#if GEGENPROBE_REFINE
-	*g = -*g; // counter-check of ENTWURF 10.14 Nr. 1 and 3: the photometric term pushes the wrong way
-	#endif
 	return true;
 }
 

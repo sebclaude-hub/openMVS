@@ -43,7 +43,7 @@
 //    to the sampled depth) is never contracted and uses correctly rounded divisions.
 // Images and depth-maps are image2d_array_t (CL_R/CL_FLOAT, one layer per view, the size of the largest
 // view), with the clamping of each view's own size. The neighbor images are interpolated by the texture
-// unit (HW_FILTER below), the depth-maps bilinearly in software (their errors grow with the distance).
+// unit (BilinearImage below), the depth-maps bilinearly in software (their errors grow with the distance).
 //
 // Random numbers: a 32-bit PCG per pixel as in PatchMatchMetal.metal (seeded x*1973 + y*9277 + 1234,
 // uniform in [0,1) on a 2^-24 grid) instead of curand; the helpers drawing from it are never contracted
@@ -52,43 +52,9 @@
 // Build options of the PatchMatch kernels (InitializeScore, ProcessPixel, FilterPlanes; one program per pair):
 //   -DNUM_VIEWS=n  the number of neighbor views (required, else only ScoreSamples is built)
 //   -DGEOM=0|1     add the geometric consistency of the neighbor depth-maps to the costs
-//   -DHW_FILTER=1  (default) the neighbor images in ScorePlane with the hardware bilinear filter (sampler),
-//                  the coordinates clamped to the view; the filter weights have only 8 bits on AMD GCN, so
-//                  the costs differ slightly from the software interpolation (depth-map stage ~1.8x faster)
-//   -DHW_FILTER=0  the software bilinear interpolation of the images (the step checks against a float
-//                  reference use it); -DHW_FILTER=2 the hardware filter without the clamp (measurement aid
-//                  only, wrong near the border of a view smaller than its layer)
-// Build options (negative tests only, never in production):
-//   -DGEGENPROBE_PHOTO=1  the color sigma of the bilateral weights 0.1 instead of 25/255
-//   -DGEGENPROBE_GEO=1    the depth-maps sampled without the texel-center offset
-//   -DGEGENPROBE_RNG=1    the random seed 1235 instead of 1234
-//   -DGEGENPROBE_FILTER=1 FilterPlanes ignores the cost threshold (drops only planes without depth)
-//   -DGEGENPROBE_SMOOTH=1 ProcessPixel lowers the cost on the smoothed plane by 0.1 instead of 0.2
-//   -DGEGENPROBE_UPSCALE=1 UpscalePlanes reads the plane one column off
 
 #ifndef GEOM
 #define GEOM 0
-#endif
-#ifndef HW_FILTER
-#define HW_FILTER 1
-#endif
-#ifndef GEGENPROBE_PHOTO
-#define GEGENPROBE_PHOTO 0
-#endif
-#ifndef GEGENPROBE_GEO
-#define GEGENPROBE_GEO 0
-#endif
-#ifndef GEGENPROBE_RNG
-#define GEGENPROBE_RNG 0
-#endif
-#ifndef GEGENPROBE_FILTER
-#define GEGENPROBE_FILTER 0
-#endif
-#ifndef GEGENPROBE_SMOOTH
-#define GEGENPROBE_SMOOTH 0
-#endif
-#ifndef GEGENPROBE_UPSCALE
-#define GEGENPROBE_UPSCALE 0
 #endif
 
 
@@ -101,11 +67,7 @@
 #define maxDist 4.f // the largest geometric weight (reprojection error in pixels, saturated)
 #define NO_LAYER 0xffffffffu // a view without depth-map
 
-#if GEGENPROBE_PHOTO
-#define sigmaColor (-1.f / (2.f * 0.1f * 0.1f))
-#else
 #define sigmaColor (-1.f / (2.f * 25.f/255.f * 25.f/255.f))
-#endif
 
 // texel (i, j) of layer l; i and j are already clamped to the view (sampler-less read, like texelFetch)
 #define TEXEL(img, l, i, j) read_imagef(img, (int4)((i), (j), (int)(l), 0)).x
@@ -165,23 +127,16 @@ float Bilinear(__read_only image2d_array_t img, const uint layer, const int w, c
 	return (1.f - b) * top + b * bottom;
 }
 
-#if HW_FILTER
-// the same with the hardware filter (texel centers at i+0.5 as well); clamping the coordinates to the
-// centers of the border texels equals clamping the texel indices to the view
+// the same for the neighbor images in ScorePlane, with the hardware filter (texel centers at i+0.5 as well);
+// clamping the coordinates to the centers of the border texels equals clamping the texel indices to the
+// view; the filter weights have only 8 bits on AMD GCN, so the costs differ slightly from the software
+// interpolation (depth-map stage ~1.8x faster)
 __constant sampler_t linearSampler = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_LINEAR;
-float BilinearHW(__read_only image2d_array_t img, const uint layer, const int w, const int h, const float x, const float y)
+float BilinearImage(__read_only image2d_array_t img, const uint layer, const int w, const int h, const float x, const float y)
 {
-	#if HW_FILTER == 1
 	const float xc = fmax(fmin(x, (float)w - 0.5f), 0.5f), yc = fmax(fmin(y, (float)h - 0.5f), 0.5f);
-	#else
-	const float xc = x, yc = y;
-	#endif
 	return read_imagef(img, linearSampler, (float4)(xc, yc, (float)layer, 0.f)).x;
 }
-#define BilinearImage BilinearHW
-#else
-#define BilinearImage Bilinear
-#endif
 
 // the spatial part of ComputeBilateralWeight (PatchMatchCUDA.cu), row-major over the 5x5 patch samples
 __constant float spatialLUT[N_PATCH_SAMPLES] = {
@@ -322,12 +277,7 @@ float GeometricConsistencyWeight(const float fx0, const float fy0, const float u
 		const float x1x = view->fx * (X1x * invZ) + view->cx, x1y = view->fy * (X1y * invZ) + view->cy;
 		if (!(X1z > 0.f))
 			return maxDist;
-		#if GEGENPROBE_GEO
-		const float texelOffset = 0.f;
-		#else
-		const float texelOffset = 0.5f;
-		#endif
-		depth1 = Bilinear(depths, view->depthLayer, view->width, view->height, x1x + texelOffset, x1y + texelOffset);
+		depth1 = Bilinear(depths, view->depthLayer, view->width, view->height, x1x + 0.5f, x1y + 0.5f);
 	}
 	if (depth1 == 0.f)
 		return maxDist;
@@ -403,7 +353,7 @@ typedef struct {
 // the random state of a pixel, as curand_init(1234, y, x) of the CUDA kernel is seeded in the Metal one
 inline uint RandInit(const int x, const int y)
 {
-	return (uint)x * 1973u + (uint)y * 9277u + (1234u + GEGENPROBE_RNG);
+	return (uint)x * 1973u + (uint)y * 9277u + 1234u;
 }
 
 // the next uniform number in [0,1) (curand_uniform: (0,1]), 24 bits, so exact in float
@@ -537,11 +487,7 @@ __kernel void FilterPlanes(__constant const View* views, __constant const Params
 	if (x >= views->width || y >= views->height)
 		return;
 	const int idx = y * views->width + x;
-	#if GEGENPROBE_FILTER
-	if (planes[idx].w <= 0.f) {
-	#else
 	if (planes[idx].w <= 0.f || costs[idx] >= params->fThresholdKeepCost) {
-	#endif
 		planes[idx] = (float4)(0.f);
 		selectedViews[idx] = 0;
 	}
@@ -558,11 +504,7 @@ __kernel void UpscalePlanes(__global const float4* src, const int srcWidth, __gl
 	const int x = get_global_id(0), y = get_global_id(1);
 	if (x >= width || y >= height)
 		return;
-	#if GEGENPROBE_UPSCALE
-	const float4 plane = src[maps[width + y] * srcWidth + max(maps[x] - 1, 0)]; // one column off
-	#else
 	const float4 plane = src[maps[width + y] * srcWidth + maps[x]];
-	#endif
 	const int idx = y * width + x;
 	planes[idx] = plane;
 	lowDepths[idx] = plane.w;
@@ -573,11 +515,7 @@ __kernel void UpscalePlanes(__global const float4* src, const int srcWidth, __gl
 #define NUM_SAMPLES 32 // the Monte-Carlo draws of the view selection
 
 // the smoothness coupling of ProcessPixel (PatchMatchCUDA.cu, docs/design/PatchMatchSmoothness.md)
-#if GEGENPROBE_SMOOTH
-#define smoothBonus 0.1f
-#else
 #define smoothBonus 0.2f // the cost reduction of a hypothesis on the smoothed plane
-#endif
 #define smoothSigmaDepth (-1.f / (2.f * 0.02f * 0.02f)) // distance to the smoothed plane relative to the depth
 #define smoothAngleNormal (13.f * M_PI_F / 180.f) // normal sigma 13 deg
 #define smoothSigmaNormal (2.f * (-1.f / (2.f * smoothAngleNormal * smoothAngleNormal))) // applied to 1-cos
