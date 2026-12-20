@@ -301,6 +301,12 @@ protected:
 	// the GPU watchdog (amdgpu lockup_timeout, 2 s) kills if it runs longer; every view's rasterization, every
 	// pair-direction and every accumulation is a job of its own (ENTWURF 5, as the PatchMatch bands)
 	void Flush() { CL_CHECK(clFlush(queue)); }
+	// test only: the face-map and image slots OPENMVS_OPENCL_TEST_REFINE_SLOTS asks for ("faces[,images]", 0 none;
+	// the images as many as the face maps if not given), at least 2 each
+	static void TestSlots(uint32_t& numFaceMaps, uint32_t& numImages);
+	// test only: the capacity of the big-face list OPENMVS_OPENCL_TEST_REFINE_BIGLIST asks for (0..BigListCapacity,
+	// e.g. 0 or a few to take the overflow paths), else BigListCapacity
+	static uint32_t TestBigListCapacity();
 
 public:
 	const float weightRegularity; // a scalar regularity weight to balance between photo-consistency and regularization terms
@@ -360,7 +366,7 @@ public:
 	// one work-item each, see ProjectMeshDepth), the Big kernels run BigGroups work-groups of 64
 	Buffer bigList, bigCount;
 	static constexpr size_t BigListCapacity = 65536, BigGroups = 64;
-	const uint32_t bigCapacity = (uint32_t)BigListCapacity; // what the kernels are told
+	uint32_t bigCapacity = 0; // what the kernels are told: BigListCapacity, or OPENMVS_OPENCL_TEST_REFINE_BIGLIST
 	Buffer statsBlockSums; // 2 floats per window-statistics block of every pair-direction of one evaluation
 	Buffer terms; // the raw per-vertex terms of one evaluation (TermsLayout), downloaded at once into termsHost
 	std::vector<float> termsHost;
@@ -638,6 +644,26 @@ void MeshRefineCL::LaunchTiles(cl_kernel kernel, int width, int height, const Ar
 	CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 2, NULL, global, local, 0, NULL, NULL));
 }
 
+void MeshRefineCL::TestSlots(uint32_t& numFaceMaps, uint32_t& numImages)
+{
+	numFaceMaps = numImages = 0;
+	if (const char* const testSlots = getenv("OPENMVS_OPENCL_TEST_REFINE_SLOTS")) {
+		char* end(NULL);
+		numFaceMaps = numImages = (uint32_t)std::strtoul(testSlots, &end, 10);
+		if (end && *end == ',')
+			numImages = (uint32_t)std::strtoul(end+1, NULL, 10);
+		if (numFaceMaps > 0)
+			numFaceMaps = MAXF(numFaceMaps, 2u);
+		if (numImages > 0)
+			numImages = MAXF(numImages, 2u);
+	}
+}
+uint32_t MeshRefineCL::TestBigListCapacity()
+{
+	if (const char* const test = getenv("OPENMVS_OPENCL_TEST_REFINE_BIGLIST"))
+		return (uint32_t)MINF(std::strtoul(test, NULL, 10), (unsigned long)BigListCapacity);
+	return (uint32_t)BigListCapacity;
+}
 uint32_t MeshRefineCL::NumValidViews() const
 {
 	uint32_t numValid(0);
@@ -939,6 +965,7 @@ bool MeshRefineCL::UploadImages()
 		!Ensure(bigList, sizeof(uint32_t)*BigListCapacity, "the big-face list") ||
 		!Ensure(bigCount, sizeof(uint32_t), "the big-face list"))
 		return false;
+	bigCapacity = TestBigListCapacity();
 	// one slot per 16x16 block of the window-statistics grid per pair-direction (an upper bound, see CUDA)
 	const size_t maxBlocks(((size_t)slotSize.width + 15)/16 * (((size_t)slotSize.height + 15)/16));
 	if (!Ensure(statsBlockSums, sizeof(float)*2*maxBlocks*NumDirections(), "the window statistics"))
@@ -957,8 +984,11 @@ bool MeshRefineCL::UploadImages()
 			bFailed = true;
 			return false;
 		}
-		uint32_t numFaceMaps, numImages;
+		uint32_t numFaceMaps, numImages, testFaceMaps, testImages;
 		PoolSlots(reserve + 2*ImageSlotBytes(), numFaceMaps, numImages);
+		TestSlots(testFaceMaps, testImages);
+		if (testFaceMaps > 0)
+			numFaceMaps = MINF(numFaceMaps, testFaceMaps);
 		faceMaps.resize(MAXF(numFaceMaps, numFirst));
 		for (Buffer& faceMap: faceMaps)
 			if (!Ensure(faceMap, FaceMapSlotBytes(), "a face map"))
@@ -967,8 +997,8 @@ bool MeshRefineCL::UploadImages()
 		for (uint32_t i=0; i<numFirst; ++i)
 			if (!AddImageSlot())
 				return false;
-		VERBOSE("OpenCL mesh refinement: %u face-map and %u image slots for %u views before the preparation, %.2f of %.2f GB allocated, %.2f GB kept for the meshes",
-			(unsigned)faceMaps.size(), (unsigned)imageSlots.size(), NumValidViews(),
+		VERBOSE("OpenCL mesh refinement: %u face-map and %u image slots for %u views before the preparation%s, %.2f of %.2f GB allocated, %.2f GB kept for the meshes",
+			(unsigned)faceMaps.size(), (unsigned)imageSlots.size(), NumValidViews(), testFaceMaps > 0 ? " (OPENMVS_OPENCL_TEST_REFINE_SLOTS)" : "",
 			(double)allocated/(1024*1024*1024), (double)budget/(1024*1024*1024), (double)reserve/(1024*1024*1024));
 	}
 	imagePool.Clear(views.size());
@@ -1066,6 +1096,12 @@ bool MeshRefineCL::GrowPools()
 	const size_t reserve(MeshGrowth(MeshBuffers(scene.mesh.faces.size(), scene.mesh.vertices.size(), numAdjacent, numIncident), scaleAreas));
 	uint32_t numFaceMaps, numImages;
 	PoolSlots(reserve, numFaceMaps, numImages);
+	uint32_t testFaceMaps, testImages;
+	TestSlots(testFaceMaps, testImages);
+	if (testFaceMaps > 0)
+		numFaceMaps = MINF(numFaceMaps, testFaceMaps);
+	if (testImages > 0)
+		numImages = MINF(numImages, testImages);
 	// the meshes must fit beside the slots there are, which never shrink: else fail now, before this scale's
 	// evaluations, rather than at an allocation of a later scale
 	if (allocated + reserve > budget) {
@@ -1091,8 +1127,8 @@ bool MeshRefineCL::GrowPools()
 	while ((uint32_t)imageSlots.size() < numImages)
 		if (!AddImageSlot())
 			return false;
-	VERBOSE("OpenCL mesh refinement: %u face-map and %u image slots for %u views, %.2f of %.2f GB allocated, %.2f GB kept for the meshes of this and the next scales",
-		numFaceMaps, numImages, NumValidViews(),
+	VERBOSE("OpenCL mesh refinement: %u face-map and %u image slots for %u views%s, %.2f of %.2f GB allocated, %.2f GB kept for the meshes of this and the next scales",
+		numFaceMaps, numImages, NumValidViews(), testFaceMaps > 0 || testImages > 0 ? " (OPENMVS_OPENCL_TEST_REFINE_SLOTS)" : "",
 		(double)allocated/(1024*1024*1024), (double)budget/(1024*1024*1024), (double)reserve/(1024*1024*1024));
 	return true;
 }

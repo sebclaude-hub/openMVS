@@ -80,7 +80,7 @@ cl_device_id SelectDevice();
 void LogNoDevice();
 
 // the free and the total memory of the device in bytes (free: from the amdgpu counters in sysfs when the
-// device reports its PCI address, else all of it)
+// device reports its PCI address, else all of it; for tests OPENMVS_OPENCL_TEST_FREE_MB overrides the free memory)
 void DeviceMemory(cl_device_id device, size_t& freeMemory, size_t& totalMemory);
 
 // a device with its context and limits, shared by the backend instances alive at a time; each instance
@@ -96,12 +96,13 @@ struct Device {
 	explicit Device(cl_device_id);
 	~Device();
 
-	// builds embedded kernels (src) with the given options; the build log is reported on failure (name: what
-	// the kernels are), the device at the first build; NULL on failure
-	cl_program BuildProgram(const std::string& options, const char* src, const char* name);
+	// builds embedded kernels (src) with the given options and those of OPENMVS_OPENCL_BUILD_OPTIONS (for
+	// measurements only); the build log is reported on failure (name: what the kernels are), the device at
+	// the first build; NULL on failure
+	cl_program BuildProgram(std::string options, const char* src, const char* name);
 
 private:
-	std::atomic<bool> built{false}; // a program was built (the device is reported once)
+	std::atomic<bool> built{false}; // a program was built (the device and the extra options are reported once)
 };
 
 // the shared device of the requested GPU, created by the first caller and released with the last holder;
