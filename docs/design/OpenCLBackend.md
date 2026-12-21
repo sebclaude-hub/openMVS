@@ -8,10 +8,18 @@ recalibration (`ConfidenceCL.cl`, driven from `PatchMatchCL.cpp`) and the mesh r
 (`SceneRefineCL.cpp/.cl`); `CLDevice.cpp/.h` holds the device, the memory budget and the program builds. It
 is a port of the CUDA kernels, not a second algorithm: every kernel keeps the CUDA orders, thresholds and
 accumulation structure (see `DepthMapConfidence.md`, `MeshRefinement.md`, `PatchMatchSmoothness.md`), and the
-deviations forced by the platform are listed in section 2. It exists for the cases the other backends do not
-cover: AMD GCN cards (Polaris, Vega) and systems without ROCm, through the open-source Mesa rusticl driver
-on Linux. Where HIP (`HIPBackend.md`) or CUDA runs, they are used and the OpenCL backend is not built; Metal
-keeps macOS.
+deviations forced by the platform are listed in section 2. Where HIP (`HIPBackend.md`) or CUDA is enabled,
+they are used and the OpenCL backend is not built; Metal keeps macOS.
+
+Why OpenCL next to HIP: the HIP build compiles the CUDA sources themselves through ROCm, so every CUDA change
+reaches it without a second copy. It assumes 32-lane wavefronts where the mesh refinement packs a warp into
+one ballot word, so on a wave64 device, which every GCN card (Polaris, Vega) is, the refinement falls back to
+the CPU, and the HIP densify path has not been run on a wave64 GPU (`HIPBackend.md`, sections 2 and 5). OpenCL
+C 1.2 has no sub-groups, so the OpenCL kernels use no wavefront-level operation and do not depend on its
+width: where CUDA uses warp shuffles and ballots, they use local memory and 32-bit atomics. It needs no ROCm
+either: on Linux it runs on Mesa's rusticl driver over radeonsi. The cost is a second copy of the kernels, not
+a second family of algorithms (see above), with the camera math in one block mirroring the host
+(`CameraModelsCL.cl`).
 
 Pinhole cameras only. A depth map with a spherical view (as reference or neighbor) is estimated on the CPU,
 and so are its confidence and the mesh refinement of a scene that has one; the log says so.
