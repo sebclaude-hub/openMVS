@@ -47,6 +47,7 @@
 #ifdef _USE_OPENCL
 
 #include "SceneDensify.h"
+#include "ConfidenceGPU.h"
 
 namespace MVS {
 
@@ -61,13 +62,15 @@ MVS_API bool IsDeviceAvailable();
 MVS_API bool DeviceMemory(size_t& freeMemory, size_t& totalMemory);
 
 // the device memory the buffers of one PatchMatch instance take for depth-maps of at most numImages views
-// of at most layerSize, the references at most refSize (Reserve)
-MVS_API size_t WorkerDeviceMemory(const cv::Size& layerSize, int numImages, const cv::Size& refSize, bool bGeomConsistency);
+// of at most layerSize, the references at most refSize, with the buffers of the confidence recalibration
+// if bConfidence (Reserve)
+MVS_API size_t WorkerDeviceMemory(const cv::Size& layerSize, int numImages, const cv::Size& refSize, bool bGeomConsistency, bool bConfidence);
 
-// how many depth-maps all the instances estimated on the device since the process started (what the
-// callers declined or could not run, and so went to the CPU, is not counted)
+// how many depth-maps and confidence-maps all the instances estimated and recalibrated on the device since
+// the process started (what the callers declined or could not run, and so went to the CPU, is not counted)
 struct Counters {
 	size_t numDepthMaps = 0;
+	size_t numConfidenceMaps = 0;
 };
 MVS_API Counters GetCounters();
 
@@ -123,15 +126,24 @@ public:
 
 	// allocate the device buffers once for the largest depth-map (numImages views of at most layerSize as
 	// the image arrays hold them, the reference at most refSize, the neighbor depth-maps too if
-	// bGeomConsistency); the driver frees released buffers lazily, so buffers re-created per pass or grown
-	// later would stay resident beside the new ones
-	void Reserve(const cv::Size& layerSize, int numImages, const cv::Size& refSize, bool bGeomConsistency);
+	// bGeomConsistency, and those of the confidence recalibration if bConfidence); the driver frees released
+	// buffers lazily, so buffers re-created per pass or grown later would stay resident beside the new ones
+	void Reserve(const cv::Size& layerSize, int numImages, const cv::Size& refSize, bool bGeomConsistency, bool bConfidence);
 
 	// estimates the depth-map of the reference (the first view) as the CUDA backend does (pyramid of
 	// nSubResolutionLevels, InitializeScore, nEstimationIters red-black iterations, FilterPlanes);
 	// returns false, before touching depthData, if this backend cannot estimate it (a spherical view,
-	// images beyond the device limits), so the caller estimates it on the CPU
-	bool EstimateDepthMap(const PlatformArr&, DepthData&);
+	// images beyond the device limits), so the caller estimates it on the CPU; with a request (the last
+	// geometric-consistency iteration) it also recalibrates the confidence from the buffers still on the
+	// device (request->done; else the caller's epilogue does, see AdjustConfidence)
+	bool EstimateDepthMap(const PlatformArr&, DepthData&, ConfAdjustRequest* pConfRequest = NULL);
+
+	// recalibrates the confidence of an estimated depth-map on the device (the epilogue of the last
+	// geometric-consistency iteration, as METAL::PatchMatch::AdjustConfidence) from its depth, normal and
+	// confidence maps and the neighbor maps of the request, with the buffers reserved for it; returns false,
+	// before touching depthData, if this instance cannot (a spherical view, no or too small reserved
+	// buffers, the instance busy with an estimation), so the caller recalibrates it on the CPU
+	bool AdjustConfidence(DepthData&, const ConfAdjustRequest&);
 
 	Params params;
 

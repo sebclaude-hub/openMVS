@@ -1412,7 +1412,7 @@ bool MVS::OpenCLModelMathTest(bool forceCPU)
 
 // what the OpenCL backend cannot estimate goes to the CPU (spherical views): the panoramas of SyntheticSphericalTest and the
 // mixed scene of SyntheticMixedGPUTest (pinhole faces with spherical neighbors) reconstructed with the OpenCL pool set up
-// must reach the accuracy of the CPU tests and not one depth-map may be counted on the device
+// must reach the accuracy of the CPU tests and not one depth-map or confidence-map may be counted on the device
 bool MVS::SyntheticSphericalCLFallbackTest(bool forceCPU)
 {
 	if (forceCPU || !CL::IsDeviceAvailable()) {
@@ -1435,9 +1435,9 @@ bool MVS::SyntheticSphericalCLFallbackTest(bool forceCPU)
 		return false;
 	}
 	const CL::Counters after(CL::GetCounters());
-	if (after.numDepthMaps != before.numDepthMaps) {
-		VERBOSE("ERROR: SyntheticSphericalCLFallbackTest: %u depth-maps of spherical scenes ran on the OpenCL device!",
-			(unsigned)(after.numDepthMaps - before.numDepthMaps));
+	if (after.numDepthMaps != before.numDepthMaps || after.numConfidenceMaps != before.numConfidenceMaps) {
+		VERBOSE("ERROR: SyntheticSphericalCLFallbackTest: %u depth-maps and %u confidence-maps of spherical scenes ran on the OpenCL device!",
+			(unsigned)(after.numDepthMaps - before.numDepthMaps), (unsigned)(after.numConfidenceMaps - before.numConfidenceMaps));
 		return false;
 	}
 	VERBOSE("SyntheticSphericalCLFallbackTest passed (%s)", TD_TIMER_GET_FMT().c_str());
@@ -1449,11 +1449,20 @@ bool MVS::SyntheticSphericalCLFallbackTest(bool forceCPU)
 // noise and outliers, random photometric confidences and the GT normals (the inputs of the last
 // geometric-consistency iteration: DepthMapsData::AdjustConfidence(DepthData&) and AdjustConfidenceGPU)
 // of the synthetic scene, for every pair of camera models: a cube face of the middle panorama against
-// the faces and the panoramas of the two others, then that panorama against the same views
+// the faces and the panoramas of the two others, then that panorama against the same views; OpenCL
+// (pinhole cameras only): the face against the faces of the two others, and the GPU declines (the
+// caller falls back to the CPU sweep) the panorama against them and the face against them and a panorama;
+// OpenCL also: the face against the faces with the confidence missing at a third of the neighbors and the
+// normals at another third (the CPU sweep takes cN = 1 and skips the normal gate there), and the face
+// without normals of its own (no normal agreement of the intra-map prior and of the neighbor votes)
 bool MVS::GPUConfidenceTest(bool forceCPU)
 {
-	#if defined(_USE_CUDA) || defined(_USE_METAL)
+	#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
+	#ifdef _USE_OPENCL
+	if (forceCPU || !CL::IsDeviceAvailable()) {
+	#else
 	if (forceCPU || !SynthGPUAvailable()) {
+	#endif
 		VERBOSE("GPUConfidenceTest skipped: no GPU");
 		return true;
 	}
@@ -1479,10 +1488,43 @@ bool MVS::GPUConfidenceTest(bool forceCPU)
 	ASSERT(idxFace != NO_ID && idxPano != NO_ID && neighborIDs.size() == 14);
 	OPTDENSE::init();
 	OPTDENSE::update();
-	#ifdef _USE_CUDA
-	const auto allocatePool([](DepthMapsData& depthMaps) { return depthMaps.AllocateCudaPool(1); });
+	// the references and their neighbors, and whether the GPU recalibrates them
+	enum Strip { STRIP_NONE, STRIP_NEIGHBORS, STRIP_REF_NORMALS };
+	struct Case { IIndex idxRef; IIndexArr neighborIDs; bool bGPU; Strip strip; };
+	std::vector<Case> cases;
+	#ifdef _USE_OPENCL
+	// the pool reserves its buffers for the views of the scene (pinhole or not, as large as the largest)
+	const auto allocatePool([](DepthMapsData& depthMaps, const Scene& scene) {
+		cv::Size maxSize(0, 0);
+		for (const Image& image: scene.images) {
+			maxSize.width = MAXF(maxSize.width, (int)image.width);
+			maxSize.height = MAXF(maxSize.height, (int)image.height);
+		}
+		return depthMaps.AllocateCLPool(1, maxSize, scene.images.size(), maxSize, true);
+	});
+	IIndexArr faceIDs;
+	IIndex idxPanoN(NO_ID);
+	for (const IIndex i: neighborIDs)
+		if (views[i].face >= 0)
+			faceIDs.push_back(i);
+		else if (idxPanoN == NO_ID)
+			idxPanoN = i;
+	ASSERT(faceIDs.size() == 12 && idxPanoN != NO_ID);
+	IIndexArr faceAndPanoIDs(faceIDs);
+	faceAndPanoIDs.push_back(idxPanoN);
+	cases.push_back({idxFace, faceIDs, true, STRIP_NONE});
+	cases.push_back({idxFace, faceIDs, true, STRIP_NEIGHBORS});
+	cases.push_back({idxFace, faceIDs, true, STRIP_REF_NORMALS});
+	cases.push_back({idxPano, faceIDs, false, STRIP_NONE});
+	cases.push_back({idxFace, faceAndPanoIDs, false, STRIP_NONE});
 	#else
-	const auto allocatePool([](DepthMapsData& depthMaps) { return depthMaps.AllocateMetalPool(1); });
+	#ifdef _USE_CUDA
+	const auto allocatePool([](DepthMapsData& depthMaps, const Scene&) { return depthMaps.AllocateCudaPool(1); });
+	#else
+	const auto allocatePool([](DepthMapsData& depthMaps, const Scene&) { return depthMaps.AllocateMetalPool(1); });
+	#endif
+	cases.push_back({idxFace, neighborIDs, true, STRIP_NONE});
+	cases.push_back({idxPano, neighborIDs, true, STRIP_NONE});
 	#endif
 	// the noisy estimates of a view: depth within 0.2% of the GT, 5% outliers within 20%, the
 	// confidence uniform in [0.2,1]
@@ -1506,8 +1548,9 @@ bool MVS::GPUConfidenceTest(bool forceCPU)
 			}
 		}
 	});
-	for (const IIndex idxRef: {idxFace, idxPano}) {
-		IIndexArr viewIDs(neighborIDs);
+	for (const Case& testCase: cases) {
+		const IIndex idxRef(testCase.idxRef);
+		IIndexArr viewIDs(testCase.neighborIDs);
 		viewIDs.InsertAt(0, idxRef);
 		const ScopedTempDir tmpDir(_T("GPUConfidence"));
 		if (!tmpDir.IsValid())
@@ -1538,13 +1581,38 @@ bool MVS::GPUConfidenceTest(bool forceCPU)
 			depthData.confMap = estimates[0].confMap.clone();
 			return depthData;
 		});
-		const char* const refName(views[idxRef].face < 0 ? "panorama" : "face");
+		// the cases without the confidence or the normals of some views (the inputs the GPU switches on)
+		const auto strip([&](DepthData& depthData) {
+			if (testCase.strip == STRIP_NEIGHBORS) {
+				for (size_t i = 1; i < depthData.images.size(); ++i) {
+					if (i % 3 == 1)
+						depthData.images[i].confMap.release();
+					else if (i % 3 == 2)
+						depthData.images[i].normalMap.release();
+				}
+			} else if (testCase.strip == STRIP_REF_NORMALS) {
+				depthData.normalMap.release();
+			}
+		});
+		const char* const refName(views[idxRef].face < 0 ? "panorama" : testCase.strip == STRIP_NEIGHBORS ? "face (neighbors without confidence or normals)" :
+			testCase.strip == STRIP_REF_NORMALS ? "face (without normals)" : "face");
 		DepthMapsData depthMaps(scene);
-		if (!allocatePool(depthMaps) || !depthMaps.HasGPUConfidence()) {
+		if (!allocatePool(depthMaps, scene) || !depthMaps.HasGPUConfidence()) {
 			VERBOSE("ERROR: GPUConfidenceTest: the %s PatchMatch can not be created!", SYNTH_GPU_BACKEND);
 			return false;
 		}
 		DepthData depthDataCPU(makeDepthData()), depthDataGPU(makeDepthData());
+		strip(depthDataCPU);
+		strip(depthDataGPU);
+		if (!testCase.bGPU) {
+			// the GPU declines before changing the confidence: the caller recalibrates it on the CPU
+			if (depthMaps.AdjustConfidenceGPU(depthDataGPU) || cv::norm(depthDataGPU.confMap, estimates[0].confMap, cv::NORM_INF) != 0) {
+				VERBOSE("ERROR: GPUConfidenceTest: %s recalibrated the %s against %u views, a camera of which it does not support!", SYNTH_GPU_BACKEND, refName, (unsigned)testCase.neighborIDs.size());
+				return false;
+			}
+			VERBOSE("GPUConfidenceTest: %s reference against %u views: %s declines (CPU fallback)", refName, (unsigned)testCase.neighborIDs.size(), SYNTH_GPU_BACKEND);
+			continue;
+		}
 		if (!depthMaps.AdjustConfidence(depthDataCPU) || !depthMaps.AdjustConfidenceGPU(depthDataGPU)) {
 			VERBOSE("ERROR: GPUConfidenceTest: the confidence recalibration of the %s did not run!", refName);
 			return false;

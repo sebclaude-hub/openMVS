@@ -103,13 +103,13 @@ public:
 	#ifdef _USE_OPENCL
 	// Construct poolSize OpenCL PatchMatch instances sharing the device, each with its device
 	// buffers reserved for depth-maps of at most maxViews views of at most maxLayer (references of
-	// at most maxRef); returns false if no OpenCL GPU device can build the kernels (caller falls
-	// back to CPU).
-	bool AllocateCLPool(unsigned poolSize, const cv::Size& maxLayer, IIndex maxViews, const cv::Size& maxRef);
+	// at most maxRef), and those of the confidence recalibration if bConfidence; returns false
+	// if no OpenCL GPU device can build the kernels (caller falls back to CPU).
+	bool AllocateCLPool(unsigned poolSize, const cv::Size& maxLayer, IIndex maxViews, const cv::Size& maxRef, bool bConfidence);
 	// Re-init each instance for the geometric-consistency phase.
 	void ReinitCLPoolForGeom();
 	// take a free slot of the pool, waiting until one is free, and hand it back after the
-	// estimation it was taken for
+	// estimation or confidence sweep it was taken for
 	unsigned AcquireCLWorker();
 	void ReleaseCLWorker(unsigned slot);
 	#endif // _USE_OPENCL
@@ -137,11 +137,11 @@ public:
 	// above indexes into. Writes depthDataRef.confMap directly (no confMapAdjusted deferred swap: see
 	// the .cpp comment for why the standalone phase's race does not apply here).
 	bool AdjustConfidence(DepthData& depthDataRef);
-	// whether the GPU estimating the depth-maps (CUDA or Metal) also recalibrates their confidence:
+	// whether the GPU estimating the depth-maps (CUDA, Metal or OpenCL) also recalibrates their confidence:
 	// a GPU PatchMatch pool exists and bEstimateConfidenceGPU is set
 	bool HasGPUConfidence() const;
 	// GPU counterpart of AdjustConfidence(DepthData&) -- same neighbor build, the prior +
-	// confirmation sweep run on the estimating GPU (ConfidenceCUDA.cu or ConfidenceMetal.metal);
+	// confirmation sweep run on the estimating GPU (ConfidenceCUDA.cu, ConfidenceMetal.metal or ConfidenceCL.cl);
 	// requires HasGPUConfidence(). Returns false on any GPU error (CPU fallback).
 	bool AdjustConfidenceGPU(DepthData& depthDataRef);
 	void MergeDepthMaps(PointCloud& pointcloud, bool bEstimateColor, bool bEstimateNormal);
@@ -197,7 +197,7 @@ public:
 	#ifdef _USE_OPENCL
 	// One OpenCL PatchMatch instance per GPU slot; each owns its queue and buffers, so
 	// no global serialization is needed. A worker thread takes a free slot for each
-	// estimation instead of owning one, so the pool can run one
+	// estimation (or confidence sweep) instead of owning one, so the pool can run one
 	// host thread more than it has slots: that thread loads the next views or saves a
 	// depth-map while all the slots compute (ComputeDepthMaps).
 	std::vector<std::unique_ptr<MVS::CL::PatchMatch>> pmCLPool;

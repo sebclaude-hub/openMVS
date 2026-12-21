@@ -2,11 +2,12 @@
 
 ## 1. Purpose and scope
 
-The OpenCL backend (`-DOpenMVS_USE_OPENCL=ON`) runs the PatchMatch depth estimation of the dense
-reconstruction (`libs/MVS/PatchMatchCL.cpp/.cl`) on any OpenCL 1.2 GPU; `CLDevice.cpp/.h` holds the device,
-the memory budget and the program builds. It is a port of the CUDA kernels, not a second algorithm: every
-kernel keeps the CUDA orders and thresholds (see `PatchMatchSmoothness.md`), and the deviations forced by the
-platform are listed in section 2. Where HIP (`HIPBackend.md`) or CUDA is enabled,
+The OpenCL backend (`-DOpenMVS_USE_OPENCL=ON`) runs the GPU stages of the dense reconstruction on any
+OpenCL 1.2 GPU: the PatchMatch depth estimation (`libs/MVS/PatchMatchCL.cpp/.cl`) and the depth-map confidence
+recalibration (`ConfidenceCL.cl`, driven from `PatchMatchCL.cpp`); `CLDevice.cpp/.h` holds the device, the
+memory budget and the program builds. It is a port of the CUDA kernels, not a second algorithm: every kernel
+keeps the CUDA orders and thresholds (see `DepthMapConfidence.md`, `PatchMatchSmoothness.md`), and the
+deviations forced by the platform are listed in section 2. Where HIP (`HIPBackend.md`) or CUDA is enabled,
 they are used and the OpenCL backend is not built; Metal keeps macOS.
 
 Why OpenCL next to HIP: the HIP build compiles the CUDA sources themselves through ROCm, so every CUDA change
@@ -17,9 +18,8 @@ either: on Linux it runs on Mesa's rusticl driver over radeonsi. The cost is a s
 a second family of algorithms (see above), with the camera math in one block mirroring the host
 (`CameraModelsCL.cl`).
 
-Pinhole cameras only. A depth map with a spherical view (as reference or neighbor) is estimated on the CPU;
-the log says so. The confidence recalibration of the depth maps (`--postprocess-dmaps`) runs on the CPU when
-requested, as for any CPU estimation.
+Pinhole cameras only. A depth map with a spherical view (as reference or neighbor) is estimated on the CPU,
+and so is its confidence; the log says so.
 
 ## 2. Design as implemented
 
@@ -62,9 +62,14 @@ patches its own scratch address into the shared binary. The workers share the de
 less 1/20 of the device and 64 MiB); buffers are reserved once for the largest depth map and reused, since
 rusticl returns freed memory late.
 
+### Confidence
+
+The confidence kernel handles the neighbors one at a time (one slot instead of N, about 36 bytes per pixel)
+and falls back to the CPU sweep for a spherical neighbor.
+
 ### Camera models
 
-The pinhole math of the programs comes from one block, `CameraModelsCL.cl`, that mirrors
+The pinhole math of both programs comes from one block, `CameraModelsCL.cl`, that mirrors
 `CameraModels.h`/`DepthGeometry.h` (ray, projection, plane homography, normal from a depth gradient, plane
 depth) and is prepended to every program by `CL::Device::BuildProgram`; `OpenCLModelMathTest` compares it with
 the host on the device. Kernels address a depth only through its operations. `MODEL` selects the model
@@ -74,8 +79,9 @@ the host on the device. Kernels address a depth only through its operations. `MO
 
 | Check | Result |
 |---|---|
-| Depth maps, ETH3D pipes/courtyard/facade, Radeon 550X (Polaris, 25 W cap), Mesa 26.2, without the confidence recalibration (the default of this backend) | F-score at 2 cm / 5 cm 0.744 / 0.842 (pipes), 0.874 / 0.952 (courtyard), 0.648 / 0.838 (facade) |
-| Depth-map stage (photometric + 2 geometric iterations) vs. the CPU, Ryzen 7 2700, median of 5 runs | 5.9x pipes, 8.8x courtyard |
+| Depth maps, ETH3D pipes/courtyard/facade, Radeon 550X (Polaris, 25 W cap), Mesa 26.2.8, Linux 7.3.8 | F-score at 2 cm / 5 cm 0.744 / 0.838 (pipes), 0.877 / 0.953 (courtyard), 0.654 / 0.841 (facade) |
+| Depth-map stage (photometric + 2 geometric iterations) vs. the CPU, Ryzen 7 2700 | 5.5x pipes, 8.2x courtyard, 8.9x facade |
+| Radeon RX Vega, 8 GB, Mesa 26.3.2: depth maps and F-scores | 15.4x / 20.5x / 25.1x the CPU; F-scores equal to the 550X within 0.0004; 20 of 20 runs without a GPU error |
 | Workers 1, 2, 4 | all 14 pipes depth maps byte-identical |
 | Unit tests | `Tests 0 1` and `Tests 2 1` exit 0 with and without the OpenCL build; Debug build with `_HEADLESS_DEBUG`: no `[ASSERT]` |
 | Spherical scenes under an OpenCL build | `SyntheticSphericalCLFallbackTest`: accuracy equal to the CPU run, no depth map counted on the device |
