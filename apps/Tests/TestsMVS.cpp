@@ -3454,6 +3454,34 @@ bool MeshRefineSyntheticTest(bool forceCPU, bool verbose)
 	}
 	#endif
 
+	// --- OpenCL run, unit scale, fresh copy of the same fixture, the same limits as CUDA ---
+	#ifdef _USE_OPENCL
+	if (!forceCPU && CL::IsDeviceAvailable()) {
+		Scene sceneCL(1);
+		Mesh gtMeshCL;
+		BuildRefineSyntheticScene(sceneCL, gtMeshCL, dir, sceneScaleUnit);
+		if (!sceneCL.RefineMeshCL(0, 640, 8, 0.f, 30, 1, 16, 2, 0.5f, 0, 0.2f, 0.9f)) {
+			VERBOSE("ERROR: MeshRefineSyntheticTest OpenCL RefineMeshCL failed!");
+			return false;
+		}
+		float rmsAfterCL;
+		if (!RefineSynthComputeRMS(sceneCL.mesh.vertices, sceneScaleUnit, marginUnit, rmsAfterCL)) {
+			VERBOSE("ERROR: MeshRefineSyntheticTest OpenCL-refined mesh has a non-finite vertex or an empty RMS window!");
+			return false;
+		}
+		const float ratio(rmsAfterCL/rmsAfterCPU);
+		if (ABS(ratio-1.f) > 0.1f) {
+			VERBOSE("ERROR: MeshRefineSyntheticTest OpenCL RMS %g diverges from CPU RMS %g (ratio %g, limit +-10%%)!", rmsAfterCL, rmsAfterCPU, ratio);
+			return false;
+		}
+		if (!(rmsAfterCL < 0.5f*footprintUnit)) {
+			VERBOSE("ERROR: MeshRefineSyntheticTest OpenCL RMS %g exceeds 0.5x pixel-footprint %g!", rmsAfterCL, 0.5f*footprintUnit);
+			return false;
+		}
+		VERBOSE("MeshRefineSyntheticTest OpenCL: RMS -> %g (CPU ratio %g)", rmsAfterCL, ratio);
+	}
+	#endif
+
 	// --- scale invariance: same fixture at 100x, CPU only ---
 	constexpr float sceneScale100(100.f);
 	const float marginScale100(2.f*sceneScale100/(float)(RefineSynthInputGridN-1));

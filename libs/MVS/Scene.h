@@ -237,6 +237,12 @@ public:
 		unsigned nMaxFaceArea, unsigned nScales, float fScaleStep, unsigned nAlternatePair, float fRegularityWeight, float fRatioRigidityElasticity,
 		float fThPlanarVertex=0.f);
 	#endif
+	#ifdef _USE_OPENCL
+	// the same on the OpenCL device (SceneRefineCL.cpp); false also if the refinement does not fit its memory
+	bool RefineMeshCL(unsigned nResolutionLevel, unsigned nMinResolution, unsigned nMaxViews, float fDecimateMesh, unsigned nCloseHoles, unsigned nEnsureEdgeSize,
+		unsigned nMaxFaceArea, unsigned nScales, float fScaleStep, unsigned nAlternatePair, float fRegularityWeight, float fRatioRigidityElasticity,
+		float fThPlanarVertex=0.f);
+	#endif
 	// input/output of RefineMeshEnergyProbe below
 	struct RefineEnergyProbe {
 		// in

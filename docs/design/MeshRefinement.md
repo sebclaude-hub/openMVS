@@ -6,18 +6,21 @@
 multi-scale subdivision pass with a gradient-descent optimization that pulls the surface toward
 photo-consistency while a Laplacian regularizer keeps it smooth.
 
-Two implementations exist side by side: the CPU path in `libs/MVS/SceneRefine.cpp`
-(`MeshRefine`/`Scene::RefineMesh`) and the CUDA path split across `libs/MVS/SceneRefineCUDA.cpp`
+Three implementations exist side by side: the CPU path in `libs/MVS/SceneRefine.cpp`
+(`MeshRefine`/`Scene::RefineMesh`), the CUDA path split across `libs/MVS/SceneRefineCUDA.cpp`
 (`MeshRefineCUDA`/`Scene::RefineMeshCUDA`) and `libs/MVS/SceneRefineCUDA.cu`/`.inl` (device kernels
-and launch wrappers). One file both backends share outright: `libs/MVS/SceneRefineCommon.h/.cpp` —
+and launch wrappers), and the OpenCL path (`OpenMVS_USE_OPENCL`) in `libs/MVS/SceneRefineCL.cpp`
+(`MeshRefineCL`/`Scene::RefineMeshCL`) and `libs/MVS/SceneRefineCL.cl` (kernels, embedded at build
+time), on the device `libs/MVS/CLDevice.h/.cpp` shares with the OpenCL PatchMatch. A build has CUDA
+or OpenCL, not both. One file all backends share outright: `libs/MVS/SceneRefineCommon.h/.cpp` —
 the scalar math both must compute identically, the `OPTREFINE` configuration space, the per-view
 image/mask preparation, the shared mesh-preparation template (`PrepareRefineMesh`), and the
 vertex-position stepper (`MeshRefineStep`). There is no `SceneRefine.h`; `MeshRefine`/
-`MeshRefineCUDA` are translation-unit-local classes. `apps/RefineMesh/RefineMesh.cpp` is the CLI
+`MeshRefineCUDA`/`MeshRefineCL` are translation-unit-local classes. `apps/RefineMesh/RefineMesh.cpp` is the CLI
 driver.
 
-The CPU path is the reference implementation. The CUDA path is required to reach the same surface
-(§2.9 lists where it legitimately differs); a CUDA/CPU disagreement outside the documented
+The CPU path is the reference implementation. The GPU paths are required to reach the same surface
+(§2.10 lists where they legitimately differ); a GPU/CPU disagreement outside the documented
 floating-point tolerance is a bug, not an acceptable variant.
 
 Scope is deliberately the PAMI 2012 formulation: photo-consistency scored on a masked 7x7 ZNCC
@@ -37,7 +40,9 @@ stage.
 to `-1`, so a CUDA build refines on the best GPU unless the CPU is requested. Refinement mutates the
 mesh in place, so `main` snapshots `scene.mesh.vertices`/`faces` before a CUDA attempt; if
 `Scene::RefineMeshCUDA` returns `false`, it restores the snapshot and runs `Scene::RefineMesh` (CPU)
-on the original input.
+on the original input. An OpenCL build takes the same branch with `Scene::RefineMeshCL` (same
+arguments, same `--gpu-device` option and default, same snapshot and logged fallback); the device is
+the one `CL::AcquireDevice` selects for the whole process.
 
 `--mesh-file/-m` defaults to `<input-file-without-extension>.ply` only when the archive type is
 `ARCHIVE_MVS`; with a `.mvs` input that resolves to the dense point cloud's `.ply`, not a mesh, and
@@ -283,7 +288,7 @@ actual stop), `gradient_tolerance=parameter_tolerance=0`. The arm refuses `--alt
 not abort the whole refinement. A finite-difference gate, `Scene::RefineMeshEnergyProbe`, validates
 the analytic gradient against a numerical one and is exercised by the test suite.
 
-### 2.10 CPU/CUDA: what is shared vs what legitimately differs
+### 2.10 CPU/CUDA/OpenCL: what is shared vs what legitimately differs
 
 Identical by construction: the shared scalar header (`SceneRefineCommon.h`), the 7x7 window, the
 visibility test, the image-gradient stencil (sampled from the image for modes 1/3, built once
@@ -302,6 +307,46 @@ convention (front faces only, perspective-correct barycentric coordinates), and 
 
 CUDA also prefetches the next scale's images on a host thread while the current scale's optimization
 runs (`MeshRefineCUDA::PrefetchImages`), so a scale switch pays only the vertex/image upload.
+
+**OpenCL** (`SceneRefineCL.cpp/.cl`) ports the CUDA kernels one by one, with the same algorithm, orders,
+thresholds, accumulation structure and prefetch, and the CUDA refusals (pinhole cameras only, no
+planar-vertex removal, no Ceres arm). The scalar math of `SceneRefineCommon.h` is copied expression for
+expression into the kernel file (OpenCL C cannot include the header). Where it differs from CUDA, and
+why:
+
+| Aspect | CUDA | OpenCL |
+|---|---|---|
+| Rasterizer depth test | one 64-bit `atomicMin` of (depth bits, face id) | three passes over the same per-face computation (`ProjectMeshDepth`, `ProjectMeshFace`, `ProjectMeshOwners`): 32-bit `atomic_min` of the depth bits, then of the face id where the depth won, then one `atomic_or` per face into its owner bit; the same lexicographic minimum, so the same face map (rusticl/radeonsi has no 64-bit atomics) |
+| Faces per pass | both passes over all faces (each rejects what the view does not see) | first every vertex is projected once per view into a one-byte outcode (`VertexOutcodes`: behind the camera, or past one side of the range `faceBBox` clamps to), then `ListFaceCandidates` appends every face whose three outcodes do not prove the rejection (a vertex behind the camera, or all three past the same side) to a list, one global atomic per work-group; the three passes loop over that list with a fixed grid (`RasterGrid`) and still test each face in full. The outcodes come from the same `ProjectVertex` numbers the passes compute and `fmin`/`fmax` pick one of them exactly, so the pre-cull drops only faces the passes would drop (on ETH3D a view keeps about a fifth to a third of the faces, scattered over the ids; the random reads of the three vertices, not the projection, were most of a pass's fixed cost). The meshes the preparation produces have their vertex ids scattered over the whole buffer (a wave of 64 faces in id order reads ~140-210 distinct 64-byte lines of the vertices), so `ListFaceCandidates` takes the faces along a Morton curve through their centroids (`SpatialFaceOrder`, host radix sort once per mesh; ~50-60 lines): the faces in that order (12 bytes per face) and their ids (4 bytes) are kept, and the list holds the ids in that order, for the final mesh of every scale, whose rasterizations are the evaluations' (the four raster kernels on ETH3D courtyard 59.3 to 38.7 s of GPU time, the same face maps). They live in the two face histograms of `ListFaceAreas`, which only the preparation needs and which are sized for the input mesh (on ETH3D 3.7 to 9.5 times the finest prepared mesh, so no memory is added; else the histograms grow, counted in the estimate); the meshes of the preparation are listed in id order, and `ListFaceAreas` drops the order before it overwrites them. The passes' writes are atomic min/or, so the list's order (spatial, and scheduling-dependent within a work-group) changes nothing; a list longer than its buffer (one word per pixel of the largest view) makes them loop over all faces instead (same result) |
+| Pixel loop of a face | every pixel of the face's bounding box | per row only the pixels that pass the inclusion test (`RowSpan`: each of the three edge tests is monotone along a row, so its end is found by stepping from an estimate with the very expression `PixelBary` evaluates); the same pixels in the same order, so the same results bit for bit, without the empty corners of the box that made long thin faces costly (rasterizer passes and `AccumulateFacePhoto`) |
+| Faces of many pixels | one thread per face, as long as the face has pixels | a face whose clamped box holds more than 1024 pixels (`BIG_FACE_AREA`) is listed (`bigList`, up to 65536 per view) and done by a second kernel per step (`ProjectMeshDepthBig`/`FaceBig`/`OwnersBig`, `AccumulateFacePhotoBig`, 64 work-groups of 64): in the rasterizer the group's work-items take the face's rows in turn (atomic min/or, so the same face map and owner bits); in the accumulation they compute the terms of 64 consecutive pixels of a row, `-0` where a pixel adds nothing, and the first work-item adds them in raster order (in blocks of 16, the loads first), the very float additions of one work-item, so the same sums bit for bit; the footprint's min and the direction bits need no order. A full list falls back to one work-item per face. Without it a single launch took up to 0.6 s on ETH3D facade (one rasterization 1.37 s, against the 2 s watchdog) and up to 2 s on a degenerate mesh; with it the longest launch on facade is 77 ms, the longest job 0.27 s, and the evaluations 12% faster in GPU time |
+| Pixel rays of the reference view | the pixel's ray (two divisions) per pixel, in the warp and again in the photometric term | `PixelRays` computes, once per reference view, the ray's x per column and its y per row with the very `div_cr` of the same operands; the warp and the photometric term read them (same numbers). `ImageMeshWarp` and `FaceDepth` run on 2-D work-groups of 16x4 pixels: no integer division per pixel, and a compact block of A projects to a compact region of B |
+| Window statistics tile | (A, B, weight) staged as three float arrays | (A, B) staged as one float2 array and the validity as one bit per sample in one 32-bit word per tile row; the window's valid count is a popcount of seven row words (a float sum of 0s and 1s below 2^24 is exact, so the same number), the five other sums in the same order as before: the same results bit for bit with a quarter less local memory and fewer local loads |
+| Owner bits | warp ballot, the owner lists of all views built once per evaluation | `atomic_or` once per face; the owner list of a reference view is built just before its accumulation group, over that one view in 16 parts of one work-group each so that every compute unit takes a share: counted and compacted in face order (`CountOwners`, `ScanViewCounts`, `CompactOwners`), then sorted by tile in the order of the tiles over the whole view (`CountOwnerTiles`, `ScanOwnerTiles`, `ScatterOwnerTiles`: per-part histograms, positions tile-major and part-minor, scatter); sorting each part on its own costs the accumulation 40% on pipes (worse locality). The list's length stays on the device: `AccumulateFacePhoto` runs over all faces and reads it, so a group needs no read-back. The sort computes each face's tile twice (histogram, scatter) instead of keeping it in a third list-sized buffer. A face folds only its own pixels into its own slots, so neither the list's order nor its place reach the result |
+| Face maps and images | every view's face map rasterized at the start of an evaluation, every view's images resident | two pools of slots sized for the largest view at the finest scale (`MeshRefineCL::SlotPool`): face maps (buffers) and images (`image2d_t` of the slot size, the view in its top-left corner, zero-filled at creation; the kernels take the view's size from its camera and sample at least `BORDER`−0.5 pixels inside it, so the larger slot never changes a sample). Each pass over the views (the pairs of `ListFaceAreas`, the groups and pair-directions of `ScoreMesh`) lists beforehand the order it needs the views in; a view missing from a pool is rasterized (face map) or uploaded from the host (image, non-blocking: the host keeps the current scale's images, `PrefetchImages` prepares the next scale's into a second set) when needed, into the free slot, else the slot whose view is needed again last (Belady; the lower view on a tie). A pair-direction holds both of its views, a group its reference view. Rasterizing is deterministic, so a view rasterized again gets the same face map; the owner bits are set at a reference view's first rasterization of the evaluation. The face maps are forgotten at every evaluation (new vertices), the images at every scale. With one slot per view every view is rasterized once per pass and uploaded once per scale, as with resident views |
+| Direction count per vertex | 64-bit (group, bits) stamp swapped in with `atomicCAS` | a 32-bit word per vertex holding the current group's direction bits, cleared before every group; `atomic_or` returns the old word, the new bits go into an integer `atomic_add` count; the same count |
+| Rounding | `__f*_rn` intrinsics | `#pragma OPENCL FP_CONTRACT OFF` in the whole program, correctly rounded division and square root (`div_cr`, `sqrt_cr`) where the device does not round them correctly |
+| Image B sampling | hardware bilinear `tex2D` | hardware bilinear sampler (`CLK_FILTER_LINEAR`, 8-bit filter weights on AMD GCN); the parity check below sampled in software like the CPU's `Sampler::Linear` instead (a check-only variant of the kernel) |
+| Launches | the evaluation recorded once per scale as a CUDA graph | every kernel enqueued on one in-order queue, a `clFlush` after every rasterized view, pair-direction and accumulation: rusticl submits everything up to the next flush or blocking call as one GPU job, and a whole evaluation in one job exceeds the 2 s GPU watchdog |
+| GPU errors and the watchdog | `cuCtxSynchronize` after every evaluation; a failure returns `false` and `main` refines on the CPU | no fallback is possible: an OpenCL call that returns an error ends the process (`CL_CHECK`, as in PatchMatch), and a job that runs past the amdgpu job timeout (the 2 s watchdog) is not reported through OpenCL at all. After the kernel driver's soft recovery has killed the job's waves, rusticl/radeonsi (Mesa 26.2.8, Linux 7.3.8, Polaris) still returns `CL_SUCCESS` from `clFinish` and `CL_COMPLETE` for the job's events (probe: a spin kernel of 5 s, `clFinish` returned after 2.03 s); there is no device query for it either. What follows is no error code either: on the context's next submission Mesa aborts the process (SIGABRT, "The CS has cancelled because the context is lost. This context is guilty of a soft recovery": rusticl's contexts are not robust, so radeonsi may not go on), as in the probe with one, two batched or two separately flushed kernels and in a refinement with a broken kernel; in another such run (84 soft recoveries) the process went on silently with wrong values and exited normally (why that run was not aborted is not established). Hence the jobs are kept far below the watchdog instead (rows "Faces of many pixels" and "Launches"; §4 #11) |
+| Device memory | allocated as needed, a failed allocation is an error | sized before any work from the budget (free device memory − 1/20 of the device − 64 MiB); if the refinement does not fit, `RefineMeshCL` returns `false` with the need and the budget in the log and `main` refines on the CPU (details below the table) |
+
+Device memory of the OpenCL refinement. What it needs is estimated before any work (`MeshRefineCL::DeviceMemoryEstimate`): two slots of each pool, the keep-masks at the finest size of the views that may have one (`MeshRefineCL::MayHaveKeepMask`: the image is undistorted on read, or `--ignore-mask-label` is set and the view has a mask), the scratch of the largest view including the rasterizer's face list, the window statistics, and the meshes (the input's buffers during the first preparation, the prepared meshes of all scales as `GrowPools` keeps room for them).
+
+The first scale's prepared mesh is not known before its preparation. `MeshRefineCL::EstimatePreparedMesh` takes it from the input mesh's projected area at the first scale (the tightest-pair area of `SampleSeenFaceArea`, without the rasterized seen test, over a sample of 100000 faces): the preparation grades the faces to about `--max-face-area`/2 px² each, so their count follows that area and not the input's face count. On ETH3D pipes, courtyard and facade (inputs of 1.3, 2.0 and 2.9 faces per px²) the prepared mesh has 1.20–1.22 faces per `--max-face-area`/2 px²; 1.28 is used, so the estimate is 4–8% above the prepared mesh, bounded by what the decimation and one subdivision can give. The estimate is a heuristic. Above the prepared mesh, a budget within the difference falls back to the CPU although the GPU would have fitted. Below it, a run may still fail right after its first preparation (`GrowPools`). On ETH3D pipes a budget of 0.62 GB falls back before any work (estimate 0.73 GB) and one of 0.81 GB refines on the GPU, with 4 face-map slots in the first preparation instead of 9. On any later allocation that does not fit (the evaluation buffers, sized by the prepared mesh) `RefineMeshCL` returns `false` as well.
+
+The pools take what the budget leaves (`MeshRefineCL::GrowPools`, after every scale's preparation; before the first one the face maps only, beside the estimated meshes, and `UploadImages` fails there if those do not fit beside two slots of each pool). Two thirds of the slots are face maps and one third images (a missing face map costs about four times a missing image), at most one per view each. They keep room for this scale's mesh buffers that are allocated only later (the face normals) and for what the next scales' meshes may add, each grown by the ratio of the image areas; without that room, the last scale of ETH3D facade does not fit. A pool grows only into what the budget leaves beside that room, never by the share the other pool already holds beyond its own, and the slots never shrink. If the room does not fit beside what is allocated already, `GrowPools` fails right after the preparation, before the scale's evaluations.
+
+Every allocation stays counted after its release: rusticl/radeonsi keep a released buffer resident for reuse by an allocation of at most its size (down to about two thirds), so a buffer that grows leaves its old self resident. The keep-masks, the slots and the per-pixel scratch are therefore sized for the finest scale already at the first (`MeshRefineCL::FinestSize`), before the pools take what the budget leaves; otherwise a pool could take the room the masks need at the finest scale and the run would fall back to the CPU only after a scale's GPU work.
+
+Measured parity (ETH3D pipes at `--resolution-level 1`, the coarse scale's first evaluation of the same
+prepared mesh, CPU on one thread, OpenCL with image B sampled in software): face maps equal on >= 99.99% of the
+pixels, every difference at a face edge; Laplacian equal, bi-Laplacian within 1e-5 relative on 99.9997%
+of the vertices; photometric gradient per vertex within 0.97% at the 95th percentile; direction count
+per vertex equal on 99.90% of the vertices, the rest almost all off by one, as often up as down; `S` within 4e-6 of the
+double-precision sum of the CPU's own per-pixel terms. The CPU's `S` itself is 1.1e-3 higher: it sums
+each pair-direction's terms in a `float` running sum, which drifts up to +2e-3 against a double sum on
+the large directions; the GPU sums fixed 16x16 blocks in a tree and the blocks in slot order.
 
 ## 3. Parameters and defaults
 
@@ -362,14 +407,14 @@ runs (`MeshRefineCUDA::PrefetchImages`), so a scale switch pays only the vertex/
    earlier `Clean` call and the field is measured after them (§2.3, §2.8); `Mesh::Clean` asserts
    this. `maxEdgeScale` therefore defaults to 0, like every other stage.
 5. **`w * MeshRefineStep::StepMax <= 1` is required** (explicit-flow stability of the stepper's
-   explicit update), enforced at the entry of `Scene::RefineMesh`/`RefineMeshCUDA`; the Ceres arm is
+   explicit update), enforced at the entry of `Scene::RefineMesh`/`RefineMeshCUDA`/`RefineMeshCL`; the Ceres arm is
    exempt (a line search has no such bound).
 6. **The CPU backend is not bit-reproducible run to run** unless `--max-threads 1` (per-pair
-   contributions are summed under a lock in whatever order threads complete). **The CUDA backend is
-   bit-reproducible** (face-parallel accumulation, ordered gather, ordered score reduction, no float
-   atomics).
-7. **CPU/CUDA parity is a bug finder, not an exact-equality gate.** Camera-projection precision and
-   float reassociation keep the two backends ~0.1-2% apart per vertex at the tail; a large
+   contributions are summed under a lock in whatever order threads complete). **The CUDA and OpenCL
+   backends are bit-reproducible** (face-parallel accumulation, ordered gather, ordered score
+   reduction, no float atomics; the OpenCL tile sort's order inside a tile does not reach the result).
+7. **CPU/GPU parity is a bug finder, not an exact-equality gate.** Camera-projection precision and
+   float reassociation keep the backends ~0.1-2% apart per vertex at the tail; a large
    disagreement is a bug, a small one is the documented approximation floor (§2.10).
 8. **`S` is photometric only**, in `[0,2]`. The regularizer is not folded into it — doing so would
    break its dimensionless range and its scale invariance, which the stepper depends on.
@@ -377,6 +422,11 @@ runs (`MeshRefineCUDA::PrefetchImages`), so a scale switch pays only the vertex/
    `--rigidity-elasticity-ratio` to 1 (§2.9); these are validated, not merely documented.
 10. **`OPTREFINE::nImageGradient` must be in `[0,3]`**; an unrecognized value is refused at the entry
     rather than silently falling back to the default.
+11. **Every OpenCL job must stay far below the GPU watchdog** (2 s with amdgpu). rusticl does not report a job the
+    driver cut short: the process is aborted on its next submission or goes on with wrong values, never with an
+    error the backend could fall back from (§2.10, "GPU errors and the watchdog"). The work per launch is
+    therefore bounded independently of the face size, and a flush ends every rasterized view, pair-direction and
+    accumulation (ETH3D facade: longest launch 77 ms, longest job 0.27 s; a degenerate mesh 0.37 s).
 
 ## 5. Validation of the shipped defaults
 
@@ -562,4 +612,9 @@ one `RefineMesh` run per cell, CPU/CUDA as noted.
    depth at the warp tap from its face (`pixelDepth`), byte-identical output, Truck (251 x 2 MP)
    8.85 -> 6.86 GB at +2% wall. A very large or very high-resolution scene can still exceed a
    single GPU's memory at the finest scale; the fix is to stream views in and out of residency,
-   which is unimplemented.
+   which is unimplemented in CUDA. The OpenCL backend streams the face maps and the images through two
+   pools of slots (§2.10) sized by what its budget leaves, and falls back to the CPU only when not even
+   two slots of each fit (on a 4 GB device at `--resolution-level 1`: ETH3D pipes needs at least 0.50 GB
+   and holds every view in both pools at 1.19 GB, courtyard at least 1.09 GB and every view at 3.08 GB of a
+   3.70 GB budget, facade at least 1.66 GB and after its first preparation 51 face-map and 25 image slots
+   for its 76 views).

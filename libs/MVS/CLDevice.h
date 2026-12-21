@@ -30,7 +30,7 @@
 */
 
 /*
-* The OpenCL device of the OpenCL compute backend (PatchMatchCL):
+* The OpenCL device shared by the OpenCL compute backends (PatchMatchCL, and the mesh refinement):
 * the choice of the device (--gpu-device), its context and limits, its free memory, building the
 * embedded kernels and the error check of the OpenCL calls.
 * Internal to the library: unlike the public backend headers it includes the OpenCL headers.
