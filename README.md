@@ -1,5 +1,11 @@
 # OpenMVS: open Multi-View Stereo reconstruction library
 
+> **This fork adds an OpenCL backend** for GPUs without CUDA or ROCm support, ex. AMD GCN cards (Polaris, Vega): depth maps, their confidence and mesh refinement. Proposed upstream in [cdcseacave/openMVS#1345](https://github.com/cdcseacave/openMVS/pull/1345) (first of three steps); this branch already has all three.
+>
+> **Use it:** clone this branch, install the dependencies as described in the [building](https://github.com/cdcseacave/openMVS/wiki/Building) wiki page plus an OpenCL 1.2 ICD loader and headers (ex. `ocl-icd-opencl-dev`), configure with `-DOpenMVS_USE_OPENCL=ON` (without CUDA), and with Mesa rusticl run as `RUSTICL_ENABLE=radeonsi DensifyPointCloud ...`.
+>
+> **Limits:** tested only on Linux with Mesa 26, on a Radeon 550X and an RX Vega. Pinhole cameras only; spherical views, and stages that do not fit the device memory, run on the CPU. Details and measurements: [docs/design/OpenCLBackend.md](docs/design/OpenCLBackend.md). The code was written with Claude (AI). Not an official OpenMVS release.
+
 [![Watch reconstruction](https://i.imgur.com/S4L0E6r.jpeg)](https://sketchfab.com/models/3aedcdd22c31447199c18dd9aec5d952/embed)
 
 ## Introduction
